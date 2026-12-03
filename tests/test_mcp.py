@@ -107,6 +107,61 @@ async def test_vault_mcp_stdio_roundtrip(tmp_path: Path, skills_dir: Path) -> No
         assert rest_payload["status"] == "restored_and_indexed"
         assert (vault_dir / "Inbox" / "Saved_Insight.md").is_file()
 
+        # Verify notebook MCP lifecycle: create_notebook -> two-step delete_notebook -> restore_notebook
+        assert {"create_notebook", "delete_notebook", "restore_notebook"} <= tool_names
+
+        nb_res = await server.call_tool(
+            "create_notebook",
+            {"folder_path": "Research/Cycle", "instructions": "Check cycles."},
+        )
+        nb_payload = json.loads("".join(getattr(c, "text", "") for c in nb_res.content))
+        assert nb_payload["status"] == "notebook_ready"
+        assert (vault_dir / "Research" / "Cycle" / "_context.md").is_file()
+
+        await server.call_tool(
+            "write_or_update_note",
+            {"note_path": "Research/Cycle/Item.md", "content": "# Item\n\nCycle analysis.", "mode": "replace"},
+        )
+        assert (vault_dir / "Research" / "Cycle" / "Item.md").is_file()
+
+        nb_preview = await server.call_tool(
+            "delete_notebook",
+            {"folder_path": "Research/Cycle", "confirm": False},
+        )
+        nb_preview_payload = json.loads("".join(getattr(c, "text", "") for c in nb_preview.content))
+        assert nb_preview_payload["status"] == "confirmation_required"
+        assert nb_preview_payload["notes_count"] == 1
+        assert (vault_dir / "Research" / "Cycle").is_dir()
+
+        # Same-turn confirm=True must be blocked
+        nb_blocked = await server.call_tool(
+            "delete_notebook",
+            {"folder_path": "Research/Cycle", "confirm": True},
+        )
+        nb_blocked_payload = json.loads("".join(getattr(c, "text", "") for c in nb_blocked.content))
+        assert nb_blocked_payload["status"] == "blocked_same_turn"
+        assert (vault_dir / "Research" / "Cycle").is_dir()
+
+        # Next user message confirms deletion
+        rag.append_message(sess["id"], "user", "Да, удали блокнот Research/Cycle")
+        nb_del = await server.call_tool(
+            "delete_notebook",
+            {"folder_path": "Research/Cycle", "confirm": True},
+        )
+        nb_del_payload = json.loads("".join(getattr(c, "text", "") for c in nb_del.content))
+        assert nb_del_payload["status"] == "moved_to_trash"
+        assert nb_del_payload["recoverable"] is True
+        assert not (vault_dir / "Research" / "Cycle").exists()
+        assert (vault_dir / nb_del_payload["trash_path"]).is_dir()
+
+        nb_rest = await server.call_tool(
+            "restore_notebook",
+            {"trash_path": nb_del_payload["trash_path"]},
+        )
+        nb_rest_payload = json.loads("".join(getattr(c, "text", "") for c in nb_rest.content))
+        assert nb_rest_payload["status"] == "restored_and_indexed"
+        assert (vault_dir / "Research" / "Cycle" / "Item.md").is_file()
+
 
 @pytest.mark.asyncio
 async def test_mcp_save_chat_message_to_note_verbatim(tmp_path: Path, skills_dir: Path) -> None:

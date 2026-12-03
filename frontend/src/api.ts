@@ -93,6 +93,31 @@ export async function deleteNote(path: string): Promise<{ deleted: boolean; path
   });
 }
 
+export async function createNotebook(
+  path: string,
+  instructions = ''
+): Promise<{ path: string; name: string; created: boolean; has_context: boolean }> {
+  return requestJson<{ path: string; name: string; created: boolean; has_context: boolean }>(
+    '/api/vault/notebook',
+    {
+      method: 'POST',
+      body: JSON.stringify({ path, instructions }),
+    }
+  );
+}
+
+export async function deleteNotebook(
+  path: string
+): Promise<{ deleted: boolean; original_path: string; trash_path: string; notes_count: number }> {
+  const params = new URLSearchParams({ path });
+  return requestJson<{ deleted: boolean; original_path: string; trash_path: string; notes_count: number }>(
+    `/api/vault/notebook?${params.toString()}`,
+    {
+      method: 'DELETE',
+    }
+  );
+}
+
 export async function importChatNote(payload: {
   title: string;
   raw_text: string;

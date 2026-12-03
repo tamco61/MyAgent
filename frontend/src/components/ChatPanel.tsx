@@ -1,16 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  ArrowUp,
   BookmarkPlus,
   Check,
   ChevronDown,
   ChevronRight,
+  Copy,
   FileText,
   Globe,
-  Layers,
   Loader2,
   MessageSquarePlus,
   Pin,
-  Send,
   Settings,
   SlidersHorizontal,
   Square,
@@ -19,31 +19,33 @@ import {
   X,
 } from 'lucide-react';
 import type {
-  ActiveSkill,
   ChatMessage,
   ChatSession,
   NoteSummary,
+  ProviderStatus,
+  ProviderUpdatePayload,
   SkillDef,
   SpecializationState,
 } from '../types';
 import { getFolderColor, suggestPathFromTitle } from '../utils/wikilinks';
 import { SkillIcon } from '../utils/skillIcons';
 import { MarkdownRenderer } from './MarkdownRenderer';
+import { ProviderSelector } from './ProviderSelector';
 
 interface ChatPanelProps {
   sessions: ChatSession[];
   activeSessionId: string | null;
   messages: ChatMessage[];
   isStreaming: boolean;
+  provider: ProviderStatus | null;
   specialization: SpecializationState;
   allSkills: SkillDef[];
   pinnedSkills: string[];
   enableWeb: boolean;
   activeNotePath: string | null;
-  scopePaths: string[];
-  scopeOnly: boolean;
   notes: NoteSummary[];
   folders: string[];
+  onUpdateProvider: (payload: ProviderUpdatePayload) => Promise<void>;
   onSelectSession: (sessionId: string) => void;
   onCreateSession: () => void;
   onDeleteSession: (sessionId: string) => void;
@@ -80,20 +82,20 @@ function ToolTraceAccordion({ toolCalls }: { toolCalls: ChatMessage['tool_calls'
   const runningTool = toolCalls.find((t) => t.status === 'running');
 
   return (
-    <div className="mb-2.5 rounded-xl bg-[#0a0e15] border border-slate-800/90 overflow-hidden">
+    <div className="rounded-lg bg-slate-900/70 border border-slate-800/70 overflow-hidden">
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="w-full px-3 py-1.5 flex items-center justify-between gap-2 text-[11px] text-slate-300 hover:bg-slate-800/40 transition cursor-pointer"
+        className="w-full px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px] text-slate-400 hover:text-slate-200 hover:bg-slate-800/40 transition cursor-pointer"
       >
-        <div className="flex items-center gap-2 min-w-0">
+        <div className="flex items-center gap-1.5 min-w-0">
           {hasRunning ? (
-            <Loader2 className="w-3.5 h-3.5 animate-spin text-cyan-400 shrink-0" />
+            <Loader2 className="w-3 h-3 animate-spin text-cyan-400 shrink-0" />
           ) : (
-            <Wrench className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+            <Wrench className="w-3 h-3 text-slate-400 shrink-0" />
           )}
           <span className="font-medium truncate">
-            Ход работы (MCP / Tools) · {toolCalls.length}
+            Шаги агента · {toolCalls.length}
           </span>
           {runningTool && (
             <span className="text-[10px] font-mono text-cyan-300 truncate">
@@ -102,22 +104,22 @@ function ToolTraceAccordion({ toolCalls }: { toolCalls: ChatMessage['tool_calls'
           )}
         </div>
         {open ? (
-          <ChevronDown className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+          <ChevronDown className="w-3 h-3 text-slate-500 shrink-0" />
         ) : (
-          <ChevronRight className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+          <ChevronRight className="w-3 h-3 text-slate-500 shrink-0" />
         )}
       </button>
 
       {open && (
-        <div className="border-t border-slate-800/80 divide-y divide-slate-800/60 max-h-64 overflow-y-auto">
+        <div className="border-t border-slate-800/70 divide-y divide-slate-800/50 max-h-56 overflow-y-auto">
           {toolCalls.map((tc, idx) => (
-            <div key={`${tc.call_id}-${idx}`} className="px-3 py-2 text-[11px] space-y-1">
+            <div key={`${tc.call_id}-${idx}`} className="px-2.5 py-2 text-[11px] space-y-1">
               <div className="flex items-center justify-between gap-2">
-                <span className="font-mono font-semibold text-indigo-300 truncate">
+                <span className="font-mono font-medium text-indigo-300 truncate">
                   {tc.name}
                 </span>
                 <span
-                  className={`text-[10px] px-1.5 py-0.2 rounded-full border shrink-0 ${
+                  className={`text-[10px] px-1.5 rounded-full border shrink-0 ${
                     tc.status === 'running'
                       ? 'bg-cyan-500/10 text-cyan-300 border-cyan-500/30'
                       : 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
@@ -127,12 +129,12 @@ function ToolTraceAccordion({ toolCalls }: { toolCalls: ChatMessage['tool_calls'
                 </span>
               </div>
               {tc.arguments && (
-                <div className="font-mono text-[10px] text-slate-400 bg-slate-900/80 rounded px-2 py-1 overflow-x-auto whitespace-pre-wrap break-all">
+                <div className="font-mono text-[10px] text-slate-400 bg-[#090c12] rounded px-2 py-1 overflow-x-auto whitespace-pre-wrap break-all">
                   {tc.arguments}
                 </div>
               )}
               {tc.output_preview && (
-                <div className="font-mono text-[10px] text-slate-400/90 bg-[#070a0f] border border-slate-800/70 rounded px-2 py-1 max-h-24 overflow-y-auto whitespace-pre-wrap break-words">
+                <div className="font-mono text-[10px] text-slate-400/90 bg-[#070a0f] border border-slate-800/60 rounded px-2 py-1 max-h-24 overflow-y-auto whitespace-pre-wrap break-words">
                   {tc.output_preview}
                 </div>
               )}
@@ -345,15 +347,15 @@ export function ChatPanel({
   activeSessionId,
   messages,
   isStreaming,
+  provider,
   specialization,
   allSkills,
   pinnedSkills,
   enableWeb,
   activeNotePath,
-  scopePaths,
-  scopeOnly,
   notes,
   folders,
+  onUpdateProvider,
   onSelectSession,
   onCreateSession,
   onDeleteSession,
@@ -366,28 +368,51 @@ export function ChatPanel({
   onSaveToNote,
 }: ChatPanelProps) {
   const [input, setInput] = useState('');
+  const [sessionsMenuOpen, setSessionsMenuOpen] = useState(false);
   const [skillsMenuOpen, setSkillsMenuOpen] = useState(false);
-  const [hoveredSkill, setHoveredSkill] = useState<ActiveSkill | null>(null);
   const [savingMsgId, setSavingMsgId] = useState<string | number | null>(null);
-  const [showCtxPopup, setShowCtxPopup] = useState(false);
+  const [copiedMsgId, setCopiedMsgId] = useState<string | number | null>(null);
 
   const bottomRef = useRef<HTMLDivElement>(null);
-  const skillsPopoverRef = useRef<HTMLDivElement>(null);
+  const sessionsPopoverRef = useRef<HTMLDivElement>(null);
+  const skillsTriggerRef = useRef<HTMLButtonElement>(null);
+  const skillsMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length, messages[messages.length - 1]?.content]);
 
   useEffect(() => {
-    if (!skillsMenuOpen) return;
+    if (!sessionsMenuOpen && !skillsMenuOpen) return;
     const onDown = (e: MouseEvent) => {
-      if (skillsPopoverRef.current && !skillsPopoverRef.current.contains(e.target as Node)) {
+      if (
+        sessionsMenuOpen &&
+        sessionsPopoverRef.current &&
+        !sessionsPopoverRef.current.contains(e.target as Node)
+      ) {
+        setSessionsMenuOpen(false);
+      }
+      if (
+        skillsMenuOpen &&
+        !skillsTriggerRef.current?.contains(e.target as Node) &&
+        !skillsMenuRef.current?.contains(e.target as Node)
+      ) {
+        setSkillsMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSessionsMenuOpen(false);
         setSkillsMenuOpen(false);
       }
     };
     document.addEventListener('mousedown', onDown);
-    return () => document.removeEventListener('mousedown', onDown);
-  }, [skillsMenuOpen]);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [sessionsMenuOpen, skillsMenuOpen]);
 
   const handleSubmit = async () => {
     const text = input.trim();
@@ -403,257 +428,139 @@ export function ChatPanel({
     }
   };
 
-  const noteTitleByPath = new Map(notes.map((n) => [n.path, n.title]));
+  const handleCopyMessage = async (msgId: string | number, content: string) => {
+    try {
+      await navigator.clipboard.writeText(content);
+      setCopiedMsgId(msgId);
+      window.setTimeout(() => {
+        setCopiedMsgId((prev) => (prev === msgId ? null : prev));
+      }, 1500);
+    } catch {
+      // Clipboard may be unavailable in restricted contexts
+    }
+  };
 
-  const scopeSummaryLabel =
-    scopePaths.length > 0
-      ? scopeOnly
-        ? `Только выбранные: ${scopePaths.length}`
-        : `Фокус: ${scopePaths.length} зам.`
-      : 'Весь Vault (RAG)';
+  const noteTitleByPath = new Map(notes.map((n) => [n.path, n.title]));
+  const activeSession = sessions.find((s) => s.id === activeSessionId) ?? sessions[0] ?? null;
+  const activeSkillsCount = specialization.active_skills.length;
+  const hasContextRules = specialization.context_files.length > 0;
 
   return (
     <aside className="w-full lg:w-[370px] xl:w-[430px] shrink-0 border-l border-slate-800/90 bg-[#0d1119] flex flex-col min-h-0 flex-1 lg:flex-none">
-      {/* Top Session Bar */}
-      <div className="h-11 shrink-0 px-3 border-b border-slate-800/90 bg-[#0f141f] flex items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5 min-w-0 flex-1">
-          <select
-            value={activeSessionId ?? ''}
-            onChange={(e) => {
-              if (e.target.value) onSelectSession(e.target.value);
-            }}
-            className="flex-1 min-w-0 px-2.5 py-1 rounded-lg bg-[#090c12] border border-slate-800 text-xs text-slate-100 focus:outline-none focus:border-indigo-500 truncate cursor-pointer"
-            title="Выбрать диалог"
+      {/* Single Clean Top Session Bar */}
+      <div className="h-11 shrink-0 px-3 border-b border-slate-800/80 bg-[#0e121b] flex items-center justify-between gap-2">
+        <div className="relative flex-1 min-w-0" ref={sessionsPopoverRef}>
+          <button
+            type="button"
+            onClick={() => setSessionsMenuOpen((v) => !v)}
+            title="Переключить диалог"
+            className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg hover:bg-slate-800/60 text-left transition cursor-pointer"
           >
-            {sessions.length === 0 && <option value="">Новый диалог</option>}
-            {sessions.map((s) => (
-              <option key={s.id} value={s.id}>
-                {s.title}
-              </option>
-            ))}
-          </select>
+            <span className="text-xs font-medium text-slate-200 truncate">
+              {activeSession?.title || 'Новый диалог'}
+            </span>
+            <ChevronDown
+              className={`w-3.5 h-3.5 text-slate-400 shrink-0 transition-transform ${
+                sessionsMenuOpen ? 'rotate-180' : ''
+              }`}
+            />
+          </button>
 
-          {activeSessionId && sessions.length > 0 && (
-            <button
-              type="button"
-              onClick={() => onDeleteSession(activeSessionId)}
-              disabled={isStreaming}
-              title="Удалить текущий диалог"
-              className="p-1.5 rounded-lg text-slate-400 hover:text-rose-300 hover:bg-slate-800/80 disabled:opacity-40 cursor-pointer transition shrink-0"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-            </button>
+          {sessionsMenuOpen && (
+            <div className="absolute left-0 top-full mt-1.5 w-full min-w-[260px] rounded-xl bg-[#131824] border border-slate-700/80 shadow-2xl p-1.5 z-50">
+              <div className="px-2 py-1 text-[10px] uppercase tracking-wider text-slate-500 flex items-center justify-between">
+                <span>Диалоги ({sessions.length})</span>
+              </div>
+              {sessions.length === 0 ? (
+                <div className="px-2.5 py-3 text-xs text-slate-500 text-center">
+                  История пуста
+                </div>
+              ) : (
+                <div className="max-h-64 overflow-y-auto space-y-0.5">
+                  {sessions.map((s) => {
+                    const isCurrent = s.id === activeSessionId;
+                    return (
+                      <div
+                        key={s.id}
+                        className={`group flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs transition ${
+                          isCurrent
+                            ? 'bg-indigo-500/18 text-indigo-100'
+                            : 'text-slate-300 hover:bg-slate-800/70'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onSelectSession(s.id);
+                            setSessionsMenuOpen(false);
+                          }}
+                          className="flex-1 min-w-0 text-left truncate cursor-pointer"
+                        >
+                          {s.title}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onDeleteSession(s.id);
+                          }}
+                          disabled={isStreaming}
+                          title="Удалить диалог"
+                          className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded text-slate-500 hover:text-rose-300 disabled:opacity-30 transition cursor-pointer shrink-0"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           )}
         </div>
 
         <button
           type="button"
-          onClick={onCreateSession}
+          onClick={() => {
+            setSessionsMenuOpen(false);
+            onCreateSession();
+          }}
           disabled={isStreaming}
-          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-100 disabled:opacity-40 cursor-pointer transition shrink-0"
+          title="Новый диалог"
+          aria-label="Новый диалог"
+          className="p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800/80 disabled:opacity-40 cursor-pointer transition shrink-0"
         >
-          <MessageSquarePlus className="w-3.5 h-3.5 text-indigo-400" />
-          <span>Новый диалог</span>
+          <MessageSquarePlus className="w-4 h-4 text-indigo-400" />
         </button>
       </div>
 
-      {/* Dynamic Specialization Strip */}
-      <div className="shrink-0 px-3 py-2 border-b border-slate-800/90 bg-[#0b0f17] space-y-1.5 relative">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-1.5 min-w-0 flex-1">
-            {specialization.active_skills.map((sk) => (
-              <div
-                key={sk.id}
-                onMouseEnter={() => setHoveredSkill(sk)}
-                onMouseLeave={() => setHoveredSkill(null)}
-                className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[11px] transition cursor-default ${
-                  sk.pinned
-                    ? 'bg-indigo-500/20 border-indigo-400/50 text-indigo-100'
-                    : 'bg-slate-800/90 border-slate-700/80 text-slate-200'
-                }`}
-                title={`${sk.description}\nОснование: ${sk.reason}`}
-              >
-                <SkillIcon name={sk.icon} className="w-3 h-3 text-cyan-300 shrink-0" />
-                <span className="truncate max-w-[165px] font-medium">{sk.name}</span>
-                {sk.pinned && <Pin className="w-2.5 h-2.5 text-indigo-300 shrink-0" />}
-              </div>
-            ))}
-
-            {specialization.context_files.length > 0 && (
-              <button
-                type="button"
-                onClick={() => setShowCtxPopup((v) => !v)}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/35 text-[10px] text-amber-200 hover:bg-amber-500/25 cursor-pointer transition"
-                title="Активные правила блокнота (_context.md)"
-              >
-                <Settings className="w-2.5 h-2.5 text-amber-400" />
-                <span>_context.md</span>
-              </button>
-            )}
-          </div>
-
-          <div className="flex items-center gap-1 shrink-0">
-            {/* Pin Skills Popover Trigger */}
-            <div className="relative" ref={skillsPopoverRef}>
-              <button
-                type="button"
-                onClick={() => setSkillsMenuOpen((v) => !v)}
-                title="Закрепить или выбрать навыки агента"
-                className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] cursor-pointer transition ${
-                  pinnedSkills.length > 0 || skillsMenuOpen
-                    ? 'bg-indigo-500/20 border-indigo-400/45 text-indigo-200'
-                    : 'bg-slate-900 hover:bg-slate-800 border-slate-800 text-slate-300'
-                }`}
-              >
-                <SlidersHorizontal className="w-3 h-3" />
-                <span className="hidden sm:inline">Навыки</span>
-                {pinnedSkills.length > 0 && (
-                  <span className="text-[10px] px-1 rounded bg-indigo-500/30 text-indigo-100">
-                    {pinnedSkills.length}
-                  </span>
-                )}
-              </button>
-
-              {skillsMenuOpen && (
-                <div className="absolute right-0 top-full mt-1.5 w-72 rounded-xl bg-[#131824] border border-slate-700/80 shadow-2xl p-2.5 z-40 space-y-1.5">
-                  <div className="text-[11px] font-semibold text-slate-200 px-1 flex items-center justify-between">
-                    <span>Навыки (skills/*.md)</span>
-                    <span className="text-[10px] font-normal text-slate-400">
-                      Закрепление
-                    </span>
-                  </div>
-                  <div className="max-h-60 overflow-y-auto space-y-1">
-                    {allSkills.map((sk) => {
-                      const isPinned = pinnedSkills.includes(sk.id);
-                      const isActive = specialization.active_skills.some((a) => a.id === sk.id);
-                      return (
-                        <button
-                          key={sk.id}
-                          type="button"
-                          onClick={() => onTogglePinSkill(sk.id)}
-                          className={`w-full text-left p-2 rounded-lg border transition cursor-pointer flex items-start gap-2 ${
-                            isPinned
-                              ? 'bg-indigo-500/18 border-indigo-400/45'
-                              : isActive
-                                ? 'bg-slate-800/70 border-slate-700/80'
-                                : 'bg-slate-900/60 border-slate-800/80 hover:border-slate-700'
-                          }`}
-                        >
-                          <SkillIcon
-                            name={sk.icon}
-                            className="w-3.5 h-3.5 text-cyan-300 mt-0.5 shrink-0"
-                          />
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center justify-between gap-1">
-                              <span className="text-[11px] font-medium text-slate-100 truncate">
-                                {sk.name}
-                              </span>
-                              <Pin
-                                className={`w-3 h-3 shrink-0 ${
-                                  isPinned ? 'text-indigo-300' : 'text-slate-600'
-                                }`}
-                              />
-                            </div>
-                            <p className="text-[10px] text-slate-400 line-clamp-2 mt-0.5 leading-snug">
-                              {sk.description}
-                            </p>
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* Web Search Toggle */}
-            <button
-              type="button"
-              onClick={onToggleWeb}
-              title={
-                enableWeb
-                  ? 'Веб-поиск включён (DuckDuckGo + fetch_webpage)'
-                  : 'Включить веб-поиск в дополнение к Vault'
-              }
-              className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] cursor-pointer transition ${
-                enableWeb
-                  ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-200'
-                  : 'bg-slate-900 hover:bg-slate-800 border-slate-800 text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              <Globe className="w-3 h-3" />
-              <span>Веб-поиск</span>
-            </button>
-          </div>
-        </div>
-
-        {/* Hover Skill Info Strip */}
-        {hoveredSkill && (
-          <div className="text-[11px] rounded-lg bg-[#131824] border border-slate-700/80 px-2.5 py-1.5 text-slate-300 shadow-lg">
-            <div className="flex items-center justify-between gap-2 mb-0.5">
-              <span className="font-semibold text-slate-100">{hoveredSkill.name}</span>
-              <span className="text-[10px] text-cyan-300">{hoveredSkill.reason}</span>
-            </div>
-            <p className="text-[10px] text-slate-400 leading-snug">
-              {hoveredSkill.description}
-            </p>
-          </div>
-        )}
-
-        {/* Active _context.md Rules Popup */}
-        {showCtxPopup && specialization.context_files.length > 0 && (
-          <div className="text-[11px] rounded-lg bg-[#131824] border border-amber-500/35 p-2.5 space-y-1.5 shadow-lg">
-            <div className="flex items-center justify-between text-amber-200 font-medium">
-              <span>Правила _context.md ({specialization.context_files.join(', ')})</span>
-              <button
-                type="button"
-                onClick={() => setShowCtxPopup(false)}
-                className="text-slate-400 hover:text-slate-200 cursor-pointer"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-            {specialization.notebook_rules ? (
-              <pre className="text-[10px] font-mono text-slate-300 bg-[#090c12] rounded p-2 whitespace-pre-wrap max-h-32 overflow-y-auto">
-                {specialization.notebook_rules}
-              </pre>
-            ) : (
-              <p className="text-[10px] text-slate-400">Правила загружены из контекста блокнота.</p>
-            )}
-          </div>
-        )}
-      </div>
-
-      {/* Messages Timeline */}
-      <div className="flex-1 overflow-y-auto px-3.5 py-4 space-y-4">
+      {/* Borderless Messages Timeline */}
+      <div className="flex-1 overflow-y-auto px-4 py-5 space-y-5">
         {messages.length === 0 ? (
-          <div className="h-full flex flex-col items-center justify-center text-center px-4 space-y-3">
-            <div className="w-10 h-10 rounded-xl bg-indigo-500/15 border border-indigo-400/30 flex items-center justify-center">
+          <div className="h-full flex flex-col items-center justify-center text-center px-3 space-y-4">
+            <div className="w-9 h-9 rounded-xl bg-indigo-500/12 border border-indigo-400/25 flex items-center justify-center">
               <SkillIcon
                 name={specialization.active_skills[0]?.icon}
-                className="w-5 h-5 text-indigo-300"
+                className="w-4 h-4 text-indigo-300"
               />
             </div>
             <div className="space-y-1">
-              <h3 className="text-xs font-semibold text-slate-200">
-                Synapse готов к исследованию
-              </h3>
-              <p className="text-[11px] text-slate-400 leading-relaxed max-w-xs">
-                Задайте вопрос по открытой заметке, свяжите идеи между блокнотами или попросите
-                сохранить структурированный конспект в Vault.
+              <h3 className="text-sm font-semibold text-slate-100">Synapse</h3>
+              <p className="text-xs text-slate-400 leading-relaxed max-w-[260px]">
+                Спрашивайте по заметкам, находите связи и сохраняйте выводы обратно в Vault.
               </p>
             </div>
-            <div className="flex flex-wrap justify-center gap-1.5 pt-1">
+            <div className="w-full max-w-[280px] space-y-1.5 pt-1">
               {[
-                'Найди связи между заметками по текущей теме',
-                'Какие главные узкие места описаны в блокнотах?',
-                'Сделай критический разбор (red-team) моих заметок',
+                'Найди связи между моими заметками',
+                'Сделай краткую выжимку по открытой заметке',
+                'Разбери слабые места и противоречия в заметках',
               ].map((prompt) => (
                 <button
                   key={prompt}
                   type="button"
                   onClick={() => void onSendMessage(prompt)}
-                  className="text-[11px] px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 transition cursor-pointer text-left"
+                  className="w-full text-[11px] px-3 py-2 rounded-xl bg-slate-900/70 hover:bg-slate-800/80 border border-slate-800/80 hover:border-slate-700 text-slate-300 transition cursor-pointer text-left"
                 >
                   {prompt}
                 </button>
@@ -665,7 +572,7 @@ export function ChatPanel({
             if (msg.role === 'user') {
               return (
                 <div key={msg.id} className="flex justify-end">
-                  <div className="max-w-[88%] rounded-2xl rounded-br-sm bg-indigo-600/25 border border-indigo-400/30 px-3.5 py-2.5 text-xs text-slate-100 whitespace-pre-wrap leading-relaxed">
+                  <div className="max-w-[85%] rounded-2xl rounded-br-md bg-slate-800/85 text-slate-100 px-3.5 py-2 text-[13px] whitespace-pre-wrap leading-relaxed">
                     {msg.content}
                   </div>
                 </div>
@@ -673,75 +580,88 @@ export function ChatPanel({
             }
 
             return (
-              <div key={msg.id} className="space-y-1.5">
-                <div
-                  className={`rounded-2xl rounded-bl-sm border p-3.5 ${
-                    msg.isError
-                      ? 'bg-rose-500/10 border-rose-500/30'
-                      : 'bg-[#111622] border-slate-800/90'
-                  }`}
-                >
-                  {msg.tool_calls.length > 0 && (
-                    <ToolTraceAccordion toolCalls={msg.tool_calls} />
-                  )}
+              <div key={msg.id} className="space-y-2">
+                {msg.tool_calls.length > 0 && (
+                  <ToolTraceAccordion toolCalls={msg.tool_calls} />
+                )}
 
-                  {msg.content ? (
+                {msg.isError ? (
+                  <div className="rounded-xl bg-rose-500/10 border border-rose-500/30 px-3.5 py-2.5 text-xs text-rose-200 leading-relaxed">
+                    {msg.content}
+                  </div>
+                ) : msg.content ? (
+                  <div className="text-slate-200">
                     <MarkdownRenderer
                       content={msg.content}
                       notes={notes}
                       onWikilinkClick={onWikilinkClick}
                       compact
                     />
-                  ) : (
-                    msg.isStreaming && (
-                      <div className="flex items-center gap-2 text-xs text-slate-400 py-1">
-                        <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400" />
-                        <span>Думаю и проверяю Vault...</span>
-                      </div>
-                    )
-                  )}
-
-                  {/* Clickable Citations */}
-                  {msg.citations.length > 0 && (
-                    <div className="mt-3 pt-2.5 border-t border-slate-800/80 flex flex-wrap items-center gap-1.5">
-                      <span className="text-[10px] font-medium uppercase tracking-wider text-slate-500 mr-0.5">
-                        Источники:
-                      </span>
-                      {msg.citations.map((path) => {
-                        const fStyle = getFolderColor(path);
-                        const label = noteTitleByPath.get(path) || path.split('/').pop() || path;
-                        return (
-                          <button
-                            key={path}
-                            type="button"
-                            onClick={() => onOpenNote(path)}
-                            title={path}
-                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-[11px] text-slate-200 transition cursor-pointer max-w-[210px]"
-                          >
-                            <FileText
-                              className="w-3 h-3 shrink-0"
-                              style={{ color: fStyle.hex }}
-                            />
-                            <span className="truncate">{label}</span>
-                          </button>
-                        );
-                      })}
+                  </div>
+                ) : (
+                  msg.isStreaming && (
+                    <div className="flex items-center gap-2 text-xs text-slate-400 py-1">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400" />
+                      <span>Думаю и проверяю Vault...</span>
                     </div>
-                  )}
-                </div>
+                  )
+                )}
 
-                {/* Save to Note Action */}
+                {/* Clickable Citations */}
+                {msg.citations.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                    {msg.citations.map((path) => {
+                      const fStyle = getFolderColor(path);
+                      const label = noteTitleByPath.get(path) || path.split('/').pop() || path;
+                      return (
+                        <button
+                          key={path}
+                          type="button"
+                          onClick={() => onOpenNote(path)}
+                          title={path}
+                          className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-slate-900/80 hover:bg-slate-800 border border-slate-800 text-[11px] text-slate-300 hover:text-slate-100 transition cursor-pointer max-w-[210px]"
+                        >
+                          <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${fStyle.dotClass}`} />
+                          <FileText className="w-3 h-3 text-slate-400 shrink-0" />
+                          <span className="truncate">{label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* Compact Action Row */}
                 {!msg.isStreaming && msg.content && !msg.isError && (
-                  <div className="px-1">
+                  <div>
                     {savingMsgId !== msg.id ? (
-                      <button
-                        type="button"
-                        onClick={() => setSavingMsgId(msg.id)}
-                        className="inline-flex items-center gap-1.5 text-[11px] text-slate-400 hover:text-indigo-300 transition cursor-pointer py-0.5"
-                      >
-                        <BookmarkPlus className="w-3.5 h-3.5" />
-                        <span>Сохранить в заметку</span>
-                      </button>
+                      <div className="flex items-center gap-3 text-[11px] text-slate-500">
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyMessage(msg.id, msg.content)}
+                          className="inline-flex items-center gap-1 hover:text-slate-200 transition cursor-pointer py-0.5"
+                          title="Скопировать ответ"
+                        >
+                          {copiedMsgId === msg.id ? (
+                            <>
+                              <Check className="w-3 h-3 text-emerald-400" />
+                              <span className="text-emerald-300">Скопировано</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3 h-3" />
+                              <span>Копировать</span>
+                            </>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSavingMsgId(msg.id)}
+                          className="inline-flex items-center gap-1 hover:text-indigo-300 transition cursor-pointer py-0.5"
+                        >
+                          <BookmarkPlus className="w-3 h-3" />
+                          <span>В заметку</span>
+                        </button>
+                      </div>
                     ) : (
                       <SaveToNotePopover
                         messageContent={msg.content}
@@ -761,55 +681,189 @@ export function ChatPanel({
         <div ref={bottomRef} />
       </div>
 
-      {/* Composer */}
-      <div className="shrink-0 p-3 border-t border-slate-800/90 bg-[#0b0f17] space-y-2">
-        <div className="flex items-center justify-between gap-2 text-[11px]">
-          <span
-            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border ${
-              scopePaths.length > 0
-                ? 'bg-indigo-500/15 border-indigo-400/40 text-indigo-200'
-                : 'bg-slate-900 border-slate-800 text-slate-400'
-            }`}
-          >
-            <Layers className="w-3 h-3" />
-            <span>{scopeSummaryLabel}</span>
-          </span>
-
-          {activeNotePath && (
-            <span className="text-[10px] font-mono text-slate-500 truncate max-w-[200px]">
-              Открыта: {activeNotePath.split('/').pop()}
-            </span>
-          )}
-        </div>
-
-        <div className="relative rounded-xl bg-[#090c12] border border-slate-800 focus-within:border-indigo-500/70 transition">
+      {/* Unified Composer */}
+      <div className="shrink-0 px-3 pb-3 pt-2 bg-[#0d1119] border-t border-slate-800/60">
+        <div className="rounded-2xl bg-[#121722] border border-slate-800/90 focus-within:border-indigo-500/60 transition">
           <textarea
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={handleKeyDown}
-            rows={3}
+            rows={2}
             placeholder="Спросить Synapse... (Enter — отправить, Shift+Enter — перенос)"
-            className="w-full bg-transparent px-3 pt-2.5 pb-9 text-xs text-slate-100 placeholder-slate-500 focus:outline-none resize-none leading-relaxed"
+            className="w-full bg-transparent px-3.5 pt-2.5 pb-1 text-[13px] text-slate-100 placeholder-slate-500 focus:outline-none resize-none leading-relaxed"
           />
-          <div className="absolute right-2 bottom-2 flex items-center gap-1.5">
+
+          <div className="flex items-center justify-between gap-1.5 px-2.5 pb-2 pt-1 relative">
+            <div className="flex items-center gap-1 min-w-0">
+              <ProviderSelector provider={provider} onUpdateProvider={onUpdateProvider} />
+
+              {/* Web Search Toggle */}
+              <button
+                type="button"
+                onClick={onToggleWeb}
+                title={
+                  enableWeb
+                    ? 'Веб-поиск включён (Wikipedia / ArXiv / HN)'
+                    : 'Включить веб-поиск в дополнение к Vault'
+                }
+                aria-label="Веб-поиск"
+                className={`h-7 px-2 inline-flex items-center gap-1 rounded-lg border text-[11px] cursor-pointer transition shrink-0 ${
+                  enableWeb
+                    ? 'bg-cyan-500/15 border-cyan-400/45 text-cyan-200'
+                    : 'bg-transparent hover:bg-slate-800/70 border-transparent text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Globe className="w-3.5 h-3.5" />
+              </button>
+
+              {/* Skills & _context.md Popover Trigger */}
+              <button
+                ref={skillsTriggerRef}
+                type="button"
+                onClick={() => setSkillsMenuOpen((v) => !v)}
+                title="Навыки агента (skills/*.md) и правила блокнота (_context.md)"
+                aria-label="Навыки и контекст"
+                className={`h-7 px-2 inline-flex items-center gap-1 rounded-lg border text-[11px] cursor-pointer transition shrink-0 ${
+                  pinnedSkills.length > 0 || skillsMenuOpen || hasContextRules
+                    ? 'bg-indigo-500/15 border-indigo-400/40 text-indigo-200'
+                    : 'bg-transparent hover:bg-slate-800/70 border-transparent text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                {(pinnedSkills.length > 0 || activeSkillsCount > 0) && (
+                  <span className="text-[10px] font-medium tabular-nums">
+                    {pinnedSkills.length > 0 ? pinnedSkills.length : activeSkillsCount}
+                  </span>
+                )}
+                {hasContextRules && (
+                  <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0" />
+                )}
+              </button>
+            </div>
+
+            {skillsMenuOpen && (
+              <div
+                ref={skillsMenuRef}
+                className="absolute left-0 right-0 bottom-full mb-2 rounded-xl bg-[#131824] border border-slate-700/80 shadow-2xl p-3 z-50 space-y-3"
+              >
+                    {/* Active Skills Summary */}
+                    {specialization.active_skills.length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="text-[10px] uppercase tracking-wider text-slate-500">
+                          Активны сейчас
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {specialization.active_skills.map((sk) => (
+                            <span
+                              key={sk.id}
+                              title={`${sk.description}\nОснование: ${sk.reason}`}
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px] ${
+                                sk.pinned
+                                  ? 'bg-indigo-500/20 border-indigo-400/50 text-indigo-100'
+                                  : 'bg-slate-800/90 border-slate-700/80 text-slate-200'
+                              }`}
+                            >
+                              <SkillIcon name={sk.icon} className="w-3 h-3 text-cyan-300 shrink-0" />
+                              <span>{sk.name}</span>
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* All Skills List (Pin / Unpin) */}
+                    <div className="space-y-1.5">
+                      <div className="text-[11px] font-semibold text-slate-200 flex items-center justify-between">
+                        <span>Навыки (skills/*.md)</span>
+                        <span className="text-[10px] font-normal text-slate-400">
+                          Закрепление
+                        </span>
+                      </div>
+                      <div className="max-h-52 overflow-y-auto space-y-1">
+                        {allSkills.map((sk) => {
+                          const isPinned = pinnedSkills.includes(sk.id);
+                          const isActive = specialization.active_skills.some((a) => a.id === sk.id);
+                          return (
+                            <button
+                              key={sk.id}
+                              type="button"
+                              onClick={() => onTogglePinSkill(sk.id)}
+                              className={`w-full text-left p-2 rounded-lg border transition cursor-pointer flex items-start gap-2 ${
+                                isPinned
+                                  ? 'bg-indigo-500/18 border-indigo-400/45'
+                                  : isActive
+                                    ? 'bg-slate-800/70 border-slate-700/80'
+                                    : 'bg-slate-900/60 border-slate-800/80 hover:border-slate-700'
+                              }`}
+                            >
+                              <SkillIcon
+                                name={sk.icon}
+                                className="w-3.5 h-3.5 text-cyan-300 mt-0.5 shrink-0"
+                              />
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center justify-between gap-1">
+                                  <span className="text-[11px] font-medium text-slate-100 truncate">
+                                    {sk.name}
+                                  </span>
+                                  <Pin
+                                    className={`w-3 h-3 shrink-0 ${
+                                      isPinned ? 'text-indigo-300' : 'text-slate-600'
+                                    }`}
+                                  />
+                                </div>
+                                <p className="text-[10px] text-slate-400 line-clamp-2 mt-0.5 leading-snug">
+                                  {sk.description}
+                                </p>
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Active _context.md Rules */}
+                    {hasContextRules && (
+                      <div className="pt-2 border-t border-slate-800/80 space-y-1">
+                        <div className="flex items-center gap-1.5 text-[11px] font-medium text-amber-200">
+                          <Settings className="w-3 h-3 text-amber-400 shrink-0" />
+                          <span className="truncate">
+                            Правила ({specialization.context_files.join(', ')})
+                          </span>
+                        </div>
+                        {specialization.notebook_rules ? (
+                          <pre className="text-[10px] font-mono text-slate-300 bg-[#090c12] rounded p-2 whitespace-pre-wrap max-h-28 overflow-y-auto">
+                            {specialization.notebook_rules}
+                          </pre>
+                        ) : (
+                          <p className="text-[10px] text-slate-400">
+                            Правила загружены из контекста блокнота.
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
             {isStreaming ? (
               <button
                 type="button"
                 onClick={onStopStreaming}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-600/80 hover:bg-rose-500 text-white text-[11px] font-medium cursor-pointer transition"
+                title="Остановить генерацию"
+                aria-label="Остановить генерацию"
+                className="w-7 h-7 rounded-lg bg-rose-600/85 hover:bg-rose-500 text-white inline-flex items-center justify-center cursor-pointer transition shrink-0"
               >
                 <Square className="w-3 h-3 fill-current" />
-                <span>Стоп</span>
               </button>
             ) : (
               <button
                 type="button"
                 onClick={() => void handleSubmit()}
                 disabled={!input.trim()}
-                className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-[11px] font-medium cursor-pointer transition"
+                title="Отправить сообщение"
+                aria-label="Отправить сообщение"
+                className="w-7 h-7 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-800 disabled:text-slate-500 text-white inline-flex items-center justify-center cursor-pointer transition shrink-0"
               >
-                <Send className="w-3 h-3" />
-                <span>Отправить</span>
+                <ArrowUp className="w-3.5 h-3.5" />
               </button>
             )}
           </div>

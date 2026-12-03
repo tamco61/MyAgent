@@ -20,8 +20,11 @@ from backend.vault import VaultManager, extract_tags, extract_title, parse_front
 
 HEADING_RE = re.compile(r"^(#{1,4})\s+(.+)$")
 TOKEN_RE = re.compile(r"[A-Za-zА-Яа-яЁё0-9_]{2,}", re.UNICODE)
+CYRILLIC_TOKEN_RE = re.compile(r"^[а-яё]+$")
+RU_INFLECTION_ENDINGS = frozenset("аеёийоуыьэюя")
 
 HASH_DIM = 384
+CHUNKER_VERSION = "v2"
 
 
 def _normalize_vec(vec: np.ndarray) -> np.ndarray:
@@ -147,6 +150,21 @@ class TextChunk:
     text: str
 
 
+def _clean_overlap_tail(text: str, overlap_chars: int) -> str:
+    """Slice trailing overlap characters without starting in the middle of a word."""
+    if overlap_chars <= 0 or not text:
+        return ""
+    if len(text) <= overlap_chars:
+        return text.strip()
+    cut = len(text) - overlap_chars
+    if cut > 0 and not text[cut - 1].isspace():
+        while cut < len(text) and not text[cut].isspace():
+            cut += 1
+        while cut < len(text) and text[cut].isspace():
+            cut += 1
+    return text[cut:].strip()
+
+
 def chunk_markdown(raw_content: str, title: str, max_chars: int = 950, overlap_chars: int = 140) -> list[TextChunk]:
     """Split Markdown notes and long chat transcripts by headings while preserving context."""
     _, body = parse_frontmatter(raw_content)
@@ -212,14 +230,29 @@ def chunk_markdown(raw_content: str, title: str, max_chars: int = 950, overlap_c
                     current = ""
                 start = 0
                 while start < len(para):
-                    end = min(len(para), start + max_chars)
+                    raw_end = min(len(para), start + max_chars)
+                    end = raw_end
+                    if raw_end < len(para):
+                        ws = para.rfind(" ", start + max_chars // 2, raw_end + 1)
+                        if ws == -1:
+                            ws = para.rfind("\n", start + max_chars // 2, raw_end + 1)
+                        if ws != -1:
+                            end = ws
                     piece = para[start:end].strip()
                     if piece:
                         chunks.append(TextChunk(chunk_index=chunk_idx, heading=heading, text=piece))
                         chunk_idx += 1
                     if end >= len(para):
                         break
-                    start = max(start + 1, end - overlap_chars)
+                    next_start = max(start + 1, end - overlap_chars)
+                    if next_start > 0 and not para[next_start - 1].isspace():
+                        while next_start < end and not para[next_start].isspace():
+                            next_start += 1
+                        while next_start < end and para[next_start].isspace():
+                            next_start += 1
+                    start = next_start if next_start < end else end
+                    while start < len(para) and para[start].isspace():
+                        start += 1
                 continue
 
             candidate = f"{current}\n\n{para}" if current else para
@@ -229,7 +262,7 @@ def chunk_markdown(raw_content: str, title: str, max_chars: int = 950, overlap_c
                 if current:
                     chunks.append(TextChunk(chunk_index=chunk_idx, heading=heading, text=current.strip()))
                     chunk_idx += 1
-                tail = current[-overlap_chars:].strip() if current and overlap_chars > 0 else ""
+                tail = _clean_overlap_tail(current, overlap_chars)
                 current = f"{tail}\n\n{para}".strip() if tail and len(tail) + len(para) + 2 <= max_chars else para
 
         if current.strip():
@@ -339,7 +372,8 @@ class RagEngine:
 
         with self._connect() as conn:
             stored_sig = self._get_meta(conn, "embedding_signature")
-            if stored_sig != current_sig:
+            stored_chunker = self._get_meta(conn, "chunker_version")
+            if stored_sig != current_sig or stored_chunker != CHUNKER_VERSION:
                 force = True
 
             existing_rows = {
@@ -372,6 +406,7 @@ class RagEngine:
                 indexed_count += 1
 
             self._set_meta(conn, "embedding_signature", current_sig)
+            self._set_meta(conn, "chunker_version", CHUNKER_VERSION)
 
         stats = self.get_stats()
         return {
@@ -406,6 +441,7 @@ class RagEngine:
                 conn, rel_path, raw, folder, abs_path.stat().st_mtime, content_hash
             )
             self._set_meta(conn, "embedding_signature", self.embedder.signature)
+            self._set_meta(conn, "chunker_version", CHUNKER_VERSION)
 
     def _upsert_note_in_conn(
         self,
@@ -542,11 +578,16 @@ class RagEngine:
             sims = mat @ query_vec
             vec_order = np.argsort(-sims)[: max(top_k * 3, 20)]
 
-            # FTS5 keyword search (OR query over extracted tokens for robust recall)
+            # FTS5 keyword search (OR query over tokens + Russian prefix/stem expansion)
             tokens = TOKEN_RE.findall(clean_query.lower())
             fts_ranked_ids: list[int] = []
             if tokens:
-                fts_expr = " OR ".join(f'"{t}"' for t in tokens[:10])
+                fts_terms: list[str] = []
+                for t in tokens[:10]:
+                    fts_terms.append(f'"{t}"*' if len(t) >= 4 else f'"{t}"')
+                    if len(t) >= 5 and CYRILLIC_TOKEN_RE.match(t) and t[-1] in RU_INFLECTION_ENDINGS:
+                        fts_terms.append(f'"{t[:-1]}"*')
+                fts_expr = " OR ".join(dict.fromkeys(fts_terms))
                 try:
                     fts_rows = conn.execute(
                         """
@@ -562,13 +603,15 @@ class RagEngine:
                 except sqlite3.OperationalError:
                     fts_ranked_ids = []
 
+            fts_set = set(fts_ranked_ids)
+            min_vec_sim = 0.38 if self.embedder.active_backend == "fastembed" else 0.15
+
             scores: dict[int, float] = {}
-            vec_sims_map: dict[int, float] = {}
+            vec_sims_map: dict[int, float] = {cid: float(sims[i]) for i, cid in enumerate(ids)}
             for rank_idx, arr_idx in enumerate(vec_order):
                 cid = ids[int(arr_idx)]
                 sim_val = float(sims[int(arr_idx)])
-                vec_sims_map[cid] = sim_val
-                if sim_val > 0.05 or rank_idx < top_k:
+                if sim_val >= min_vec_sim or cid in fts_set:
                     scores[cid] = scores.get(cid, 0.0) + 1.0 / (60.0 + rank_idx + 1)
 
             for rank_idx, cid in enumerate(fts_ranked_ids):
@@ -587,6 +630,7 @@ class RagEngine:
                 item["score"] = round(float(rrf_score), 5)
                 item["semantic_sim"] = round(vec_sims_map.get(cid, 0.0), 4)
                 item["in_scope"] = _matches_scope(item["note_path"])
+                item["fts_match"] = cid in fts_set
                 results.append(item)
             return results
 

@@ -22,7 +22,7 @@ def test_vault_crud_wikilinks_and_backlinks(tmp_path: Path) -> None:
     act = vault.read_note("Robotics/Actuators.md")
     assert act["title"] == "Actuators"
     assert "robotics" in act["tags"]
-    assert act["outgoing_links"] == [{"raw": "Rare_Earths", "resolved_path": "Economics/Rare_Earths.md"}]
+    assert act["outgoing_links"] == [{"raw": "Rare_Earths", "resolved_path": "Economics/Rare_Earths.md", "title": "Rare Earths"}]
     assert act["backlinks"] == [{"path": "Economics/Rare_Earths.md", "title": "Rare Earths"}]
 
     nodes, edges = vault.build_wikilink_graph()
@@ -99,3 +99,32 @@ def test_trash_list_restore_and_context_protection(tmp_path: Path) -> None:
     assert restored["path"] == "Economics/Draft.md"
     assert "Temporary content." in restored["content"]
     assert vault.list_trash() == []
+
+
+def test_notebook_create_trash_restore_and_validation(tmp_path: Path) -> None:
+    vault = VaultManager(tmp_path / "vault")
+
+    created = vault.create_notebook("Macro/History", instructions="Focus on monetary cycles.")
+    assert created["path"] == "Macro/History"
+    assert created["created"] is True
+    assert created["has_context"] is True
+    assert (tmp_path / "vault" / "Macro" / "History" / "_context.md").is_file()
+
+    vault.write_note("Macro/History/Money.md", "# Money\n\nGold vs fiat credit.")
+
+    for bad in ("", "..", ".trash", "Macro/../.git", "Macro/*"):
+        with pytest.raises(ValueError):
+            vault.resolve_folder(bad)
+
+    trashed = vault.trash_notebook("Macro/History")
+    assert trashed["original_path"] == "Macro/History"
+    assert trashed["trash_path"].startswith(".trash/")
+    assert trashed["notes_count"] == 1
+    assert not (tmp_path / "vault" / "Macro" / "History").exists()
+    assert (tmp_path / "vault" / trashed["trash_path"]).is_dir()
+
+    restored = vault.restore_notebook(trashed["trash_path"])
+    assert restored["restored_path"] == "Macro/History"
+    assert restored["notes_count"] == 1
+    assert (tmp_path / "vault" / "Macro" / "History" / "Money.md").is_file()
+    assert (tmp_path / "vault" / "Macro" / "History" / "_context.md").is_file()

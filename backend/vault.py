@@ -133,6 +133,25 @@ class VaultManager:
             raise ValueError(f"Path escapes vault directory: {rel_path}") from exc
         return candidate
 
+    def resolve_folder(self, folder_path: str) -> Path:
+        """Safely resolve a relative notebook folder inside vault_dir, blocking traversal and hidden dirs."""
+        norm = folder_path.strip().strip("/").replace("\\", "/")
+        if not norm:
+            raise ValueError("Notebook path cannot be empty.")
+        if "*" in norm or "?" in norm:
+            raise ValueError("Wildcards are not allowed in notebook path.")
+        parts = norm.split("/")
+        if any(part in ("", ".", "..") or part.startswith(".") for part in parts):
+            raise ValueError(f"Invalid notebook path: {folder_path}")
+        candidate = (self.vault_dir / "/".join(parts)).resolve()
+        try:
+            rel = candidate.relative_to(self.vault_dir)
+        except ValueError as exc:
+            raise ValueError(f"Path escapes vault directory: {folder_path}") from exc
+        if rel == Path("."):
+            raise ValueError("Notebook path cannot be vault root.")
+        return candidate
+
     def rel_str(self, abs_path: Path) -> str:
         return abs_path.resolve().relative_to(self.vault_dir).as_posix()
 
@@ -314,14 +333,8 @@ class VaultManager:
 
         link_index = self._build_link_index()
         raw_links = extract_wikilinks(body)
-        outgoing_links = [
-            {
-                "raw": lnk,
-                "resolved_path": self.resolve_wikilink(lnk, link_index),
-            }
-            for lnk in raw_links
-        ]
 
+        title_by_path: dict[str, str] = {canonical_rel: title}
         backlinks: list[dict[str, str]] = []
         for p in self._iter_note_files():
             other_rel = self.rel_str(p)
@@ -329,16 +342,42 @@ class VaultManager:
                 continue
             other_raw = p.read_text(encoding="utf-8", errors="replace")
             other_fm, other_body = parse_frontmatter(other_raw)
+            other_title = extract_title(other_rel, other_fm, other_body)
+            title_by_path[other_rel] = other_title
             for lnk in extract_wikilinks(other_body):
                 resolved = self.resolve_wikilink(lnk, link_index)
                 if resolved == canonical_rel:
-                    backlinks.append(
-                        {
-                            "path": other_rel,
-                            "title": extract_title(other_rel, other_fm, other_body),
-                        }
-                    )
+                    backlinks.append({"path": other_rel, "title": other_title})
                     break
+
+        outgoing_links: list[dict[str, Any]] = []
+        seen_resolved: set[str] = set()
+        seen_unresolved: set[str] = set()
+        for lnk in raw_links:
+            resolved = self.resolve_wikilink(lnk, link_index)
+            if resolved:
+                if resolved in seen_resolved:
+                    continue
+                seen_resolved.add(resolved)
+                outgoing_links.append(
+                    {
+                        "raw": lnk,
+                        "resolved_path": resolved,
+                        "title": title_by_path.get(resolved),
+                    }
+                )
+            else:
+                low = lnk.strip().lower()
+                if low in seen_unresolved:
+                    continue
+                seen_unresolved.add(low)
+                outgoing_links.append(
+                    {
+                        "raw": lnk,
+                        "resolved_path": None,
+                        "title": None,
+                    }
+                )
 
         nb_ctx = self.get_notebook_context([canonical_rel])
         return {
@@ -484,6 +523,112 @@ class VaultManager:
             return False
         self.trash_note(rel_path)
         return True
+
+    def create_notebook(self, folder_path: str, instructions: str = "") -> dict[str, Any]:
+        """Create a notebook directory inside vault and optionally seed _context.md rules."""
+        target = self.resolve_folder(folder_path)
+        if target.exists() and not target.is_dir():
+            raise ValueError(f"A file already exists at notebook path: {folder_path}")
+        existed = target.is_dir()
+        target.mkdir(parents=True, exist_ok=True)
+        canonical_rel = self.rel_str(target)
+        if instructions.strip():
+            self.update_notebook_context_rule(canonical_rel, instructions.strip())
+        return {
+            "path": canonical_rel,
+            "name": target.name,
+            "created": not existed,
+            "has_context": (target / "_context.md").is_file(),
+        }
+
+    def inspect_notebook(self, folder_path: str) -> dict[str, Any]:
+        """Inspect notebook contents (notes count and paths) prior to deletion."""
+        target = self.resolve_folder(folder_path)
+        if not target.is_dir():
+            raise FileNotFoundError(f"Notebook not found: {folder_path}")
+        canonical_rel = self.rel_str(target)
+        note_rels = [
+            self.rel_str(p)
+            for p in sorted(target.rglob("*"))
+            if p.is_file()
+            and p.suffix.lower() in ALLOWED_EXTENSIONS
+            and not p.name.startswith("_context")
+            and not any(part.startswith(".") for part in p.relative_to(target).parts)
+        ]
+        return {
+            "path": canonical_rel,
+            "name": target.name,
+            "notes_count": len(note_rels),
+            "notes": note_rels,
+            "has_context": (target / "_context.md").is_file(),
+        }
+
+    def trash_notebook(self, folder_path: str) -> dict[str, Any]:
+        """Move a notebook folder safely into vault/.trash instead of permanently deleting it."""
+        info = self.inspect_notebook(folder_path)
+        target = self.resolve_folder(info["path"])
+        canonical_rel = info["path"]
+        trash_dir = self.vault_dir / ".trash"
+        trash_dir.mkdir(parents=True, exist_ok=True)
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        encoded_name = canonical_rel.replace("/", "__")
+        candidate = trash_dir / f"{timestamp}__notebook__{encoded_name}"
+        suffix = 2
+        while candidate.exists():
+            candidate = trash_dir / f"{timestamp}__notebook__{encoded_name}_{suffix}"
+            suffix += 1
+        target.rename(candidate)
+        return {
+            "original_path": canonical_rel,
+            "trash_path": self.rel_str(candidate),
+            "trashed_at": timestamp,
+            "notes_count": info["notes_count"],
+            "notes": info["notes"],
+            "has_context": info["has_context"],
+        }
+
+    def restore_notebook(self, trash_path: str, target_path: str | None = None) -> dict[str, Any]:
+        """Restore a soft-deleted notebook folder from vault/.trash back into the vault."""
+        norm = trash_path.strip().lstrip("/").replace("\\", "/")
+        if not norm.startswith(".trash/"):
+            norm = f".trash/{norm}"
+        trash_root = (self.vault_dir / ".trash").resolve()
+        candidate = (self.vault_dir / norm).resolve()
+        try:
+            candidate.relative_to(trash_root)
+        except ValueError as exc:
+            raise ValueError(f"Path escapes .trash directory: {trash_path}") from exc
+        if not candidate.is_dir():
+            raise FileNotFoundError(f"Trashed notebook not found: {trash_path}")
+
+        if target_path and target_path.strip():
+            dest_rel = target_path.strip()
+        else:
+            name = candidate.name
+            if "__notebook__" in name:
+                rest = name.split("__notebook__", 1)[1]
+                dest_rel = rest.replace("__", "/")
+            elif "__" in name:
+                dest_rel = name.split("__", 1)[1].replace("__", "/")
+            else:
+                dest_rel = name
+        dest = self.resolve_folder(dest_rel)
+        if dest.exists():
+            raise ValueError(f"Destination notebook already exists: {self.rel_str(dest)}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        candidate.rename(dest)
+        restored_notes = [
+            p
+            for p in dest.rglob("*")
+            if p.is_file()
+            and p.suffix.lower() in ALLOWED_EXTENSIONS
+            and not p.name.startswith("_context")
+            and not any(part.startswith(".") for part in p.relative_to(dest).parts)
+        ]
+        return {
+            "restored_path": self.rel_str(dest),
+            "notes_count": len(restored_notes),
+        }
 
     def update_notebook_context_rule(self, target_path: str, rule: str) -> dict[str, Any]:
         """Persist a specialization/instruction rule in the folder's _context.md."""

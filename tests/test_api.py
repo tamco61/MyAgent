@@ -104,6 +104,30 @@ def test_api_end_to_end_without_llm_key(tmp_path: Path, skills_dir: Path) -> Non
         assert "specialization" in stream.text
         assert "done" in stream.text
 
+        # Create notebook, add note inside it, verify RAG indexes it, then soft-delete notebook and verify RAG pruning
+        nb_create = client.post(
+            "/api/vault/notebook",
+            json={"path": "TempNotebook", "instructions": "Verify API rules."},
+        )
+        assert nb_create.status_code == 200
+        assert nb_create.json()["path"] == "TempNotebook"
+        assert nb_create.json()["has_context"] is True
+
+        assert client.post(
+            "/api/vault/note",
+            json={"path": "TempNotebook/TestNote.md", "content": "# Test Note\n\nTemporary notebook body."},
+        ).status_code == 200
+        stats_before = client.get("/api/rag/stats").json()
+
+        nb_del = client.delete("/api/vault/notebook", params={"path": "TempNotebook"})
+        assert nb_del.status_code == 200
+        assert nb_del.json()["deleted"] is True
+        assert nb_del.json()["notes_count"] == 1
+        assert nb_del.json()["trash_path"].startswith(".trash/")
+        assert not (vault_dir / "TempNotebook").exists()
+        stats_after = client.get("/api/rag/stats").json()
+        assert stats_after["notes_count"] == stats_before["notes_count"] - 1
+
 
 def test_skills_integrity_and_graph_on_vault(tmp_path: Path, skills_dir: Path) -> None:
     cfg = Settings(

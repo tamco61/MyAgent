@@ -33,6 +33,11 @@ class NoteWriteRequest(BaseModel):
     content: str
 
 
+class NotebookCreateRequest(BaseModel):
+    path: str
+    instructions: str = ""
+
+
 class NoteAppendRequest(BaseModel):
     path: str
     content: str
@@ -220,6 +225,24 @@ def create_app(custom_settings: Settings | None = None, start_mcp: bool = True) 
                 raise HTTPException(status_code=404, detail=f"Note not found: {path}")
             svc.rag.sync_single_note(svc.vault, path)
             return {"deleted": True, "path": path}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/vault/notebook")
+    def create_notebook(req: NotebookCreateRequest) -> dict[str, Any]:
+        try:
+            return svc.vault.create_notebook(req.path, instructions=req.instructions)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/vault/notebook")
+    def delete_notebook(path: str = Query(...)) -> dict[str, Any]:
+        try:
+            trashed = svc.vault.trash_notebook(path)
+            svc.rag.sync_vault(svc.vault)
+            return {"deleted": True, **trashed}
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

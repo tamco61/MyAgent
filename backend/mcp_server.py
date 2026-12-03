@@ -341,6 +341,136 @@ def restore_note(
 
 
 @mcp.tool()
+def create_notebook(
+    folder_path: Annotated[str, "Relative notebook folder path inside vault, e.g. 'Macroeconomics' or 'Projects/AI'"],
+    instructions: Annotated[str, "Optional initial rules/instructions saved into the notebook's _context.md"] = "",
+) -> str:
+    """Create a new notebook (folder) inside the vault and optionally initialize _context.md rules."""
+    try:
+        created = _VAULT.create_notebook(folder_path, instructions=instructions)
+        return json.dumps(
+            {
+                "status": "notebook_ready",
+                **created,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    except ValueError as exc:
+        return json.dumps({"error": str(exc)}, ensure_ascii=False)
+
+
+@mcp.tool()
+def delete_notebook(
+    folder_path: Annotated[str, "Exact relative notebook folder path inside vault, e.g. 'Drafts'"],
+    confirm: Annotated[bool, "Must be True ONLY after the user explicitly confirmed deleting this notebook"] = False,
+) -> str:
+    """Safely move a notebook folder to vault/.trash/ (two-step: preview with confirm=False first, delete only with confirm=True)."""
+    if "*" in folder_path or "?" in folder_path:
+        return json.dumps(
+            {"error": "Wildcards are not allowed. Specify an exact notebook folder_path."},
+            ensure_ascii=False,
+        )
+    try:
+        info = _VAULT.inspect_notebook(folder_path)
+    except (FileNotFoundError, ValueError) as exc:
+        return json.dumps({"error": str(exc)}, ensure_ascii=False)
+
+    pending_key = f"notebook:{info['path']}"
+    current_user_msg_id = _RAG.get_latest_user_message_id()
+
+    if not confirm:
+        _RAG.set_pending_delete(pending_key, current_user_msg_id)
+        return json.dumps(
+            {
+                "status": "confirmation_required",
+                "path": info["path"],
+                "notes_count": info["notes_count"],
+                "notes_preview": info["notes"][:15],
+                "has_context": info["has_context"],
+                "hint": (
+                    "STOP HERE. Do NOT call delete_notebook again in this turn. "
+                    "Show the user this notebook and the count/list of notes inside, and wait for their NEXT message confirming deletion."
+                ),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+
+    pending_id = _RAG.get_pending_delete(pending_key)
+    if pending_id is None:
+        _RAG.set_pending_delete(pending_key, current_user_msg_id)
+        return json.dumps(
+            {
+                "status": "blocked_no_preview",
+                "path": info["path"],
+                "notes_count": info["notes_count"],
+                "notes_preview": info["notes"][:15],
+                "has_context": info["has_context"],
+                "error": (
+                    "Deletion blocked: you must preview the notebook and ask the user to "
+                    "confirm in their NEXT message before deleting."
+                ),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+
+    if current_user_msg_id <= pending_id:
+        return json.dumps(
+            {
+                "status": "blocked_same_turn",
+                "path": info["path"],
+                "error": (
+                    "Deletion blocked: cannot confirm in the same turn. Stop calling tools, "
+                    "ask the user to confirm, and wait for their NEXT message."
+                ),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+
+    try:
+        trashed = _VAULT.trash_notebook(info["path"])
+        _RAG.clear_pending_delete(pending_key)
+        _RAG.sync_vault(_VAULT)
+        return json.dumps(
+            {
+                "status": "moved_to_trash",
+                "original_path": trashed["original_path"],
+                "trash_path": trashed["trash_path"],
+                "notes_count": trashed["notes_count"],
+                "recoverable": True,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        return json.dumps({"error": str(exc)}, ensure_ascii=False)
+
+
+@mcp.tool()
+def restore_notebook(
+    trash_path: Annotated[str, "Path inside .trash/ returned by delete_notebook"],
+    target_path: Annotated[str, "Optional custom restore folder path inside vault"] = "",
+) -> str:
+    """Restore a soft-deleted notebook folder from vault/.trash/ and re-index its notes in RAG."""
+    try:
+        restored = _VAULT.restore_notebook(trash_path, target_path=target_path or None)
+        _RAG.sync_vault(_VAULT)
+        return json.dumps(
+            {
+                "status": "restored_and_indexed",
+                **restored,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        return json.dumps({"error": str(exc)}, ensure_ascii=False)
+
+
+@mcp.tool()
 def update_notebook_context_rule(
     target_path: Annotated[str, "Folder or note path whose notebook _context.md should remember this rule"],
     rule: Annotated[str, "Persistent instruction/specialization rule for future conversations in this notebook"],

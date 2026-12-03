@@ -60,6 +60,7 @@ export interface NoteSummary {
 export interface OutgoingLink {
   raw: string;
   resolved_path: string | null;
+  title?: string | null;
 }
 
 export interface Backlink {
@@ -131,6 +132,7 @@ export interface RagHit {
   score: number;
   semantic_sim: number;
   in_scope: boolean;
+  fts_match?: boolean;
 }
 
 export interface SkillDef {

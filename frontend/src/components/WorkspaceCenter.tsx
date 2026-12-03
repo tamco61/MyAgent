@@ -3,7 +3,6 @@ import {
   ArrowLeft,
   ArrowRight,
   Check,
-  CheckSquare,
   Edit3,
   Eye,
   FileText,
@@ -14,8 +13,6 @@ import {
   PlusCircle,
   Save,
   Settings,
-  Square,
-  Trash2,
   X,
 } from 'lucide-react';
 import type {
@@ -42,9 +39,7 @@ interface WorkspaceCenterProps {
   onToggleSemantic: () => void;
   onRefreshGraph: () => void;
   onOpenNote: (path: string, switchToPreview?: boolean) => void;
-  onToggleScopePath: (path: string) => void;
   onSaveNote: (path: string, content: string) => Promise<void>;
-  onDeleteNote: (path: string) => Promise<void>;
   onOfferCreateNote: (target: string) => void;
   onOpenNewNote: () => void;
 }
@@ -63,29 +58,24 @@ export function WorkspaceCenter({
   onToggleSemantic,
   onRefreshGraph,
   onOpenNote,
-  onToggleScopePath,
   onSaveNote,
-  onDeleteNote,
   onOfferCreateNote,
   onOpenNewNote,
 }: WorkspaceCenterProps) {
   const [draftContent, setDraftContent] = useState('');
   const [saving, setSaving] = useState(false);
   const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
-  const [confirmDelete, setConfirmDelete] = useState(false);
-  const [deleting, setDeleting] = useState(false);
   const [missingLinkTarget, setMissingLinkTarget] = useState<string | null>(null);
   const [showContextRules, setShowContextRules] = useState(false);
 
   useEffect(() => {
     setDraftContent(activeNote?.content ?? '');
-    setConfirmDelete(false);
     setMissingLinkTarget(null);
     setSaveFeedback(null);
   }, [activeNote?.path, activeNote?.content]);
 
   const isDirty = Boolean(activeNote && draftContent !== activeNote.content);
-  const isInScope = Boolean(activeNote && scopePaths.includes(activeNote.path));
+  const noteTitleByPath = new Map(notes.map((n) => [n.path, n.title]));
 
   const handleSave = async () => {
     if (!activeNote || saving) return;
@@ -120,17 +110,6 @@ export function WorkspaceCenter({
       onOpenNote(resolvedPath, true);
     } else {
       setMissingLinkTarget(target);
-    }
-  };
-
-  const handleConfirmDelete = async () => {
-    if (!activeNote || deleting) return;
-    setDeleting(true);
-    try {
-      await onDeleteNote(activeNote.path);
-      setConfirmDelete(false);
-    } finally {
-      setDeleting(false);
     }
   };
 
@@ -243,58 +222,6 @@ export function WorkspaceCenter({
               <span>Граф связей</span>
             </button>
           </div>
-
-          {activeNote && !activeNote.path.endsWith('_context.md') && (
-            <button
-              type="button"
-              onClick={() => onToggleScopePath(activeNote.path)}
-              title={isInScope ? 'Убрать заметку из контекста чата' : 'Добавить заметку в контекст чата'}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs transition cursor-pointer ${
-                isInScope
-                  ? 'bg-indigo-500/20 border-indigo-400/45 text-indigo-200'
-                  : 'bg-slate-900 hover:bg-slate-800 border-slate-800 text-slate-300'
-              }`}
-            >
-              {isInScope ? (
-                <CheckSquare className="w-3.5 h-3.5 text-indigo-400" />
-              ) : (
-                <Square className="w-3.5 h-3.5 text-slate-500" />
-              )}
-              <span className="hidden sm:inline">В контекст</span>
-            </button>
-          )}
-
-          {activeNote && (
-            confirmDelete ? (
-              <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-rose-500/15 border border-rose-500/40 text-xs">
-                <span className="text-rose-200 text-[11px]">Удалить?</span>
-                <button
-                  type="button"
-                  onClick={() => void handleConfirmDelete()}
-                  disabled={deleting}
-                  className="px-1.5 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-medium cursor-pointer"
-                >
-                  {deleting ? '...' : 'Да'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirmDelete(false)}
-                  className="p-0.5 text-slate-300 hover:text-white cursor-pointer"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setConfirmDelete(true)}
-                title="Удалить заметку"
-                className="p-1.5 rounded-lg bg-slate-900 hover:bg-rose-500/15 border border-slate-800 hover:border-rose-500/40 text-slate-400 hover:text-rose-300 transition cursor-pointer"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-              </button>
-            )
-          )}
         </div>
       </div>
 
@@ -477,7 +404,7 @@ export function WorkspaceCenter({
                             key={bl.path}
                             type="button"
                             onClick={() => onOpenNote(bl.path, true)}
-                            className="px-2 py-1 rounded-md bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/25 text-[11px] text-emerald-200 transition cursor-pointer truncate max-w-full"
+                            className="px-2 py-1 rounded-md bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/25 text-[11px] text-emerald-200 transition cursor-pointer truncate max-w-full text-left"
                             title={bl.path}
                           >
                             {bl.title}
@@ -499,24 +426,30 @@ export function WorkspaceCenter({
                       </p>
                     ) : (
                       <div className="flex flex-wrap gap-1.5">
-                        {activeNote.outgoing_links.map((ol) => (
-                          <button
-                            key={ol.raw}
-                            type="button"
-                            onClick={() => handleWikilinkClick(ol.raw, ol.resolved_path)}
-                            className={`px-2 py-1 rounded-md border text-[11px] transition cursor-pointer truncate max-w-full ${
-                              ol.resolved_path
-                                ? 'bg-violet-500/10 hover:bg-violet-500/20 border-violet-500/30 text-violet-200'
-                                : 'bg-slate-900 border-dashed border-slate-700 text-slate-400 hover:text-amber-200 hover:border-amber-500/40'
-                            }`}
-                            title={
-                              ol.resolved_path ??
-                              `Не найдена — нажмите, чтобы создать «${ol.raw}»`
-                            }
-                          >
-                            [[{ol.raw}]]
-                          </button>
-                        ))}
+                        {activeNote.outgoing_links.map((ol) => {
+                          const label =
+                            ol.title ||
+                            (ol.resolved_path ? noteTitleByPath.get(ol.resolved_path) : undefined) ||
+                            ol.raw;
+                          return (
+                            <button
+                              key={ol.resolved_path ?? ol.raw}
+                              type="button"
+                              onClick={() => handleWikilinkClick(ol.raw, ol.resolved_path)}
+                              className={`px-2 py-1 rounded-md border text-[11px] transition cursor-pointer truncate max-w-full text-left ${
+                                ol.resolved_path
+                                  ? 'bg-violet-500/10 hover:bg-violet-500/20 border-violet-500/30 text-violet-200'
+                                  : 'bg-slate-900 border-dashed border-slate-700 text-slate-400 hover:text-amber-200 hover:border-amber-500/40'
+                              }`}
+                              title={
+                                ol.resolved_path ??
+                                `Не найдена — нажмите, чтобы создать «${ol.raw}»`
+                              }
+                            >
+                              {label}
+                            </button>
+                          );
+                        })}
                       </div>
                     )}
                   </div>

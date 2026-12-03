@@ -2,8 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, X } from 'lucide-react';
 import {
   appendNote,
+  createNotebook,
   createSession,
   deleteNote,
+  deleteNotebook,
   deleteSession,
   getGraph,
   getProvider,
@@ -261,9 +263,9 @@ export function App() {
     try {
       const res = await reindexRag(false);
       setRagStats(res);
-      await refreshGraph(includeSemantic);
+      await Promise.all([refreshVaultTree(), refreshGraph(includeSemantic)]);
     } catch (err) {
-      showError(err, 'Ошибка переиндексации');
+      showError(err, 'Ошибка синхронизации');
     } finally {
       setReindexing(false);
     }
@@ -281,18 +283,73 @@ export function App() {
     await Promise.all([refreshVaultTree(), refreshRagStats(), refreshGraph(includeSemantic)]);
   };
 
-  const handleDeleteNote = async (path: string) => {
-    await deleteNote(path);
-    setScopePaths((prev) => prev.filter((p) => p !== path));
+  const handleDeleteNotes = async (paths: string[]) => {
+    const uniquePaths = Array.from(new Set(paths.map((p) => p.trim()).filter(Boolean)));
+    if (uniquePaths.length === 0) return;
+
+    const deletedPaths: string[] = [];
+    for (const p of uniquePaths) {
+      try {
+        await deleteNote(p);
+        deletedPaths.push(p);
+      } catch (err) {
+        showError(err, `Не удалось удалить заметку: ${p}`);
+      }
+    }
+
+    if (deletedPaths.length === 0) return;
+
+    const deletedSet = new Set(deletedPaths);
+    const remainingScope = scopePaths.filter((p) => !deletedSet.has(p));
+    setScopePaths(remainingScope);
+    if (remainingScope.length === 0) {
+      setScopeOnly(false);
+    }
+
     const treeRes = await refreshVaultTree();
     await Promise.all([refreshRagStats(), refreshGraph(includeSemantic)]);
-    if (activeNote?.path === path) {
+    if (activeNote && deletedSet.has(activeNote.path)) {
       const fallback = treeRes.notes[0]?.path;
       if (fallback) {
         await openNote(fallback, true);
       } else {
         setActiveNote(null);
       }
+    }
+  };
+
+  const handleCreateNotebook = async (folderPath: string) => {
+    await createNotebook(folderPath);
+    await refreshVaultTree();
+  };
+
+  const handleDeleteNotebook = async (folderPath: string) => {
+    try {
+      await deleteNotebook(folderPath);
+      const prefix = `${folderPath.replace(/\/+$/, '')}/`;
+      const remainingScope = scopePaths.filter(
+        (p) => p !== folderPath && !p.startsWith(prefix)
+      );
+      setScopePaths(remainingScope);
+      if (remainingScope.length === 0) {
+        setScopeOnly(false);
+      }
+
+      const treeRes = await refreshVaultTree();
+      await Promise.all([refreshRagStats(), refreshGraph(includeSemantic)]);
+      if (
+        activeNote &&
+        (activeNote.path === folderPath || activeNote.path.startsWith(prefix))
+      ) {
+        const fallback = treeRes.notes[0]?.path;
+        if (fallback) {
+          await openNote(fallback, true);
+        } else {
+          setActiveNote(null);
+        }
+      }
+    } catch (err) {
+      showError(err, `Не удалось удалить блокнот: ${folderPath}`);
     }
   };
 
@@ -639,11 +696,6 @@ export function App() {
   return (
     <div className="h-screen w-screen overflow-hidden flex flex-col bg-[#0b0e14] text-slate-100">
       <HeaderBar
-        provider={provider}
-        ragStats={ragStats}
-        reindexing={reindexing}
-        onUpdateProvider={handleUpdateProvider}
-        onReindex={handleReindex}
         onOpenNewNote={() => setNewNoteModal({ open: true, title: '', folder: '' })}
         onOpenImport={() => setImportOpen(true)}
       />
@@ -692,6 +744,8 @@ export function App() {
             activeNotePath={activeNote?.path ?? null}
             scopePaths={scopePaths}
             scopeOnly={scopeOnly}
+            ragStats={ragStats}
+            syncing={reindexing}
             onSelectNote={(path) => {
               void openNote(path, true);
               setMobilePane('workspace');
@@ -702,6 +756,10 @@ export function App() {
               setScopePaths([]);
               setScopeOnly(false);
             }}
+            onSyncVault={handleReindex}
+            onDeleteNotes={handleDeleteNotes}
+            onCreateNotebook={handleCreateNotebook}
+            onDeleteNotebook={handleDeleteNotebook}
           />
         </div>
 
@@ -723,9 +781,7 @@ export function App() {
             onToggleSemantic={handleToggleSemantic}
             onRefreshGraph={() => void refreshGraph(includeSemantic)}
             onOpenNote={(path, switchToPreview = true) => void openNote(path, switchToPreview)}
-            onToggleScopePath={handleToggleScopePath}
             onSaveNote={handleSaveNote}
-            onDeleteNote={handleDeleteNote}
             onOfferCreateNote={handleOfferCreateNote}
             onOpenNewNote={() => setNewNoteModal({ open: true, title: '', folder: '' })}
           />
@@ -737,15 +793,15 @@ export function App() {
             activeSessionId={activeSessionId}
             messages={messages}
             isStreaming={isStreaming}
+            provider={provider}
             specialization={specialization}
             allSkills={allSkills}
             pinnedSkills={pinnedSkills}
             enableWeb={enableWeb}
             activeNotePath={activeNote?.path ?? null}
-            scopePaths={scopePaths}
-            scopeOnly={scopeOnly}
             notes={notes}
             folders={folderNames}
+            onUpdateProvider={handleUpdateProvider}
             onSelectSession={(id) => void handleSelectSession(id)}
             onCreateSession={() => void handleCreateSession()}
             onDeleteSession={(id) => void handleDeleteSession(id)}

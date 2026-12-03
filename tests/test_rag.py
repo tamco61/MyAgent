@@ -70,3 +70,52 @@ def test_chat_session_persistence(tmp_path: Path) -> None:
     assert "Explain cycloidal" in sessions[0]["title"]
     msgs = rag.get_session_messages(sess["id"])
     assert len(msgs) == 2
+
+
+def test_chunk_markdown_overlap_preserves_word_boundaries() -> None:
+    para1 = "Финансовая репрессия и инфляция в экономике послевоенного периода описаны подробно."
+    para2 = "Золотой стандарт и монетарная политика центральных банков ограничивали эмиссию."
+    para3 = "Долговая нагрузка требовала долгосрочного контроля процентных ставок и резервов."
+    md = f"# Экономика\n\n{para1}\n\n{para2}\n\n{para3}"
+    chunks = chunk_markdown(md, title="Экономика", max_chars=150, overlap_chars=40)
+    assert len(chunks) >= 2
+    expected_words = set((para1 + " " + para2 + " " + para3).split())
+    for c in chunks[1:]:
+        first_word = c.text.split()[0]
+        assert first_word in expected_words, f"Chunk started mid-word: {first_word!r} in {c.text!r}"
+
+    # Oversized single paragraph should also split cleanly on word boundaries
+    long_single = " ".join(["индустриализация", "инфляция", "золото", "резервы", "экономика"] * 30)
+    single_chunks = chunk_markdown(long_single, title="Длинный абзац", max_chars=180, overlap_chars=35)
+    assert len(single_chunks) >= 3
+    for c in single_chunks:
+        words = c.text.split()
+        assert words[0] in {"индустриализация", "инфляция", "золото", "резервы", "экономика"}
+        assert words[-1] in {"индустриализация", "инфляция", "золото", "резервы", "экономика"}
+
+
+def test_rag_russian_inflection_and_unrelated_cutoff(tmp_path: Path) -> None:
+    vault = VaultManager(tmp_path / "vault")
+    vault.write_note(
+        "History/Industrialization.md",
+        "# Индустриализация\n\nЭпоха Сталина и экономическая перестройка 1930-х годов.",
+    )
+    vault.write_note(
+        "Finance/Gold.md",
+        "# Золотой стандарт\n\nИнфляция в США и резервы центральных банков.",
+    )
+
+    rag = RagEngine(tmp_path / "data" / "brain.db", LocalEmbedder(provider="hash"))
+    rag.sync_vault(vault)
+
+    # Russian inflection: "Сталин" matches "Сталина" and vice versa
+    hits = rag.search("Сталин", top_k=5)
+    assert hits and hits[0]["note_path"] == "History/Industrialization.md"
+    assert hits[0]["fts_match"] is True
+
+    hits_gen = rag.search("Сталина", top_k=5)
+    assert hits_gen and hits_gen[0]["note_path"] == "History/Industrialization.md"
+
+    # Unrelated query should return empty instead of weak noise
+    unrelated = rag.search("квантовая гравитация", top_k=5)
+    assert unrelated == []
