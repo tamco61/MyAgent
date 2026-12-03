@@ -201,3 +201,26 @@ def test_rag_hashtag_search_and_combined_filtering(tmp_path: Path) -> None:
     assert combined
     assert combined[0]["note_path"] == "Finance/Fiat.md"
     assert all("финансы" in h["tags"] for h in combined)
+
+
+def test_standalone_session_store_and_split_modules(tmp_path: Path):
+    from backend.chunker import CHUNKER_VERSION, chunk_markdown as chunk_md
+    from backend.embeddings import LocalEmbedder as SplitEmbedder
+    from backend.sessions import SessionStore
+
+    chunks = chunk_md("# Заголовок\n\nТекст заметки для проверки.", title="Test")
+    assert chunks and CHUNKER_VERSION == "v2"
+    vec = SplitEmbedder(provider="hash").embed_query("проверка")
+    assert vec.shape[0] > 0
+
+    store = SessionStore(tmp_path / "data" / "sessions.db")
+    sess = store.create_session(title="Standalone", notebook="Tech")
+    msg = store.append_message(sess["id"], "user", "Удалить заметку?")
+    assert store.get_latest_user_message()["id"] == msg["id"]
+    store.set_pending_delete("Tech/Note.md", msg["id"], session_id=sess["id"])
+    info = store.get_pending_delete_info("Tech/Note.md")
+    assert info is not None and info["msg_id"] == msg["id"] and info["session_id"] == sess["id"]
+    assert store.count_user_messages_after(sess["id"], msg["id"]) == 0
+    store.clear_pending_delete("Tech/Note.md")
+    assert store.get_pending_delete_info("Tech/Note.md") is None
+

@@ -1,6 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LocateFixed, RefreshCw, Sparkles, ZoomIn, ZoomOut } from 'lucide-react';
-import type { GraphData, GraphEdge, GraphNode } from '../types';
+import type { GraphData, GraphEdge } from '../types';
+import {
+  findNodeAt,
+  renderGraphFrame,
+  screenToWorld,
+  stepGraphPhysics,
+  syncGraphNodes,
+  type GraphCamera,
+  type SimNode,
+} from '../utils/graphEngine';
 import { getFolderColor } from '../utils/wikilinks';
 
 interface GraphViewProps {
@@ -15,28 +24,10 @@ interface GraphViewProps {
   onOpenNote: (path: string) => void;
 }
 
-interface SimNode extends GraphNode {
-  x: number;
-  y: number;
-  vx: number;
-  vy: number;
-  r: number;
-  color: string;
-}
-
 interface HoveredInfo {
   node: SimNode;
   screenX: number;
   screenY: number;
-}
-
-function hashSeed(str: string): number {
-  let h = 2166136261;
-  for (let i = 0; i < str.length; i++) {
-    h ^= str.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return (h >>> 0) / 4294967295;
 }
 
 export function GraphView({
@@ -57,7 +48,7 @@ export function GraphView({
   const simEdgesRef = useRef<GraphEdge[]>([]);
   const nodeMapRef = useRef<Map<string, SimNode>>(new Map());
 
-  const cameraRef = useRef({ panX: 0, panY: 0, zoom: 1 });
+  const cameraRef = useRef<GraphCamera>({ panX: 0, panY: 0, zoom: 1 });
   const sizeRef = useRef({ width: 800, height: 600 });
   const alphaRef = useRef(1);
 
@@ -117,46 +108,10 @@ export function GraphView({
   // Sync graphData into simulation nodes/edges while preserving existing node coordinates
   useEffect(() => {
     if (!graphData) return;
-
-    const prevMap = nodeMapRef.current;
-    const nextMap = new Map<string, SimNode>();
-    const total = Math.max(1, graphData.nodes.length);
-
-    const nextNodes: SimNode[] = graphData.nodes.map((n, idx) => {
-      const existing = prevMap.get(n.id);
-      const radius = 8 + Math.min(10, n.degree * 1.45) + Math.min(4, Math.sqrt(n.word_count) * 0.14);
-      const color = getFolderColor(n.folder || n.id).hex;
-
-      if (existing) {
-        existing.label = n.label;
-        existing.folder = n.folder;
-        existing.tags = n.tags;
-        existing.word_count = n.word_count;
-        existing.degree = n.degree;
-        existing.r = radius;
-        existing.color = color;
-        nextMap.set(n.id, existing);
-        return existing;
-      }
-
-      const angle = (idx / total) * Math.PI * 2 + hashSeed(n.id) * 0.7;
-      const dist = 145 + hashSeed(n.id + '_r') * 130;
-      const sim: SimNode = {
-        ...n,
-        x: Math.cos(angle) * dist,
-        y: Math.sin(angle) * dist,
-        vx: 0,
-        vy: 0,
-        r: radius,
-        color,
-      };
-      nextMap.set(n.id, sim);
-      return sim;
-    });
-
-    simNodesRef.current = nextNodes;
-    nodeMapRef.current = nextMap;
-    simEdgesRef.current = graphData.edges;
+    const synced = syncGraphNodes(graphData, nodeMapRef.current);
+    simNodesRef.current = synced.nodes;
+    nodeMapRef.current = synced.nodeMap;
+    simEdgesRef.current = synced.edges;
     alphaRef.current = 1;
     scheduleRenderRef.current();
   }, [graphData]);
@@ -215,276 +170,22 @@ export function GraphView({
       if (canvas) {
         const ctx = canvas.getContext('2d');
         if (ctx) {
-          // 1. Physics step
-          const alpha = alphaRef.current;
-          if (alpha > 0.008 && nodes.length > 0) {
-            const repulsion = 9600;
-            const gravity = 0.014;
-
-            // Center gravity
-            for (const n of nodes) {
-              if (dragNodeRef.current === n) continue;
-              n.vx -= n.x * gravity * alpha;
-              n.vy -= n.y * gravity * alpha;
-            }
-
-            // Pairwise repulsion & collision
-            for (let i = 0; i < nodes.length; i++) {
-              const a = nodes[i];
-              for (let j = i + 1; j < nodes.length; j++) {
-                const b = nodes[j];
-                let dx = b.x - a.x;
-                let dy = b.y - a.y;
-                let distSq = dx * dx + dy * dy;
-                if (distSq < 1) {
-                  dx = (hashSeed(a.id) - 0.5) * 2;
-                  dy = (hashSeed(b.id) - 0.5) * 2;
-                  distSq = dx * dx + dy * dy + 1;
-                }
-                const dist = Math.sqrt(distSq);
-                const nx = dx / dist;
-                const ny = dy / dist;
-
-                const repForce = (repulsion / distSq) * alpha;
-                const minSep = a.r + b.r + 68;
-                const colForce = dist < minSep ? (minSep - dist) * 0.28 : 0;
-                const totalForce = repForce + colForce;
-
-                if (dragNodeRef.current !== a) {
-                  a.vx -= nx * totalForce;
-                  a.vy -= ny * totalForce;
-                }
-                if (dragNodeRef.current !== b) {
-                  b.vx += nx * totalForce;
-                  b.vy += ny * totalForce;
-                }
-              }
-            }
-
-            // Spring attraction along edges
-            for (const edge of edges) {
-              const src = nodeMap.get(edge.source);
-              const dst = nodeMap.get(edge.target);
-              if (!src || !dst) continue;
-              const dx = dst.x - src.x;
-              const dy = dst.y - src.y;
-              const dist = Math.sqrt(dx * dx + dy * dy) || 1;
-              const isSemantic = edge.type === 'semantic';
-              const targetLen = isSemantic ? 245 : 190;
-              const k = isSemantic ? 0.018 : 0.042;
-              const force = (dist - targetLen) * k * alpha;
-              const fx = (dx / dist) * force;
-              const fy = (dy / dist) * force;
-              if (dragNodeRef.current !== src) {
-                src.vx += fx;
-                src.vy += fy;
-              }
-              if (dragNodeRef.current !== dst) {
-                dst.vx -= fx;
-                dst.vy -= fy;
-              }
-            }
-
-            // Integrate + damp
-            for (const n of nodes) {
-              if (dragNodeRef.current === n) {
-                n.vx = 0;
-                n.vy = 0;
-                continue;
-              }
-              n.vx *= 0.84;
-              n.vy *= 0.84;
-              const maxV = 18;
-              n.vx = Math.max(-maxV, Math.min(maxV, n.vx));
-              n.vy = Math.max(-maxV, Math.min(maxV, n.vy));
-              n.x += n.vx;
-              n.y += n.vy;
-            }
-
-            if (!dragNodeRef.current) {
-              const nextAlpha = alpha * 0.992;
-              alphaRef.current = nextAlpha <= 0.008 ? 0 : nextAlpha;
-            }
-          }
-
-          // 2. Render frame
-          const dpr = window.devicePixelRatio || 1;
-          const { width, height } = sizeRef.current;
-          const { panX, panY, zoom } = cameraRef.current;
-
-          ctx.save();
-          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-          ctx.clearRect(0, 0, width, height);
-
-          // Subtle dot background grid
-          const gridStep = 32 * zoom;
-          if (gridStep > 12) {
-            ctx.fillStyle = 'rgba(148, 163, 184, 0.08)';
-            const offX = ((panX % gridStep) + gridStep) % gridStep;
-            const offY = ((panY % gridStep) + gridStep) % gridStep;
-            for (let gx = offX; gx < width; gx += gridStep) {
-              for (let gy = offY; gy < height; gy += gridStep) {
-                ctx.fillRect(gx, gy, 1.2, 1.2);
-              }
-            }
-          }
-
-          ctx.translate(panX, panY);
-          ctx.scale(zoom, zoom);
-
-          const hoveredNode = hoveredNodeRef.current;
-          const neighborSet = new Set<string>();
-          if (hoveredNode) {
-            neighborSet.add(hoveredNode.id);
-            for (const e of edges) {
-              if (e.source === hoveredNode.id) neighborSet.add(e.target);
-              if (e.target === hoveredNode.id) neighborSet.add(e.source);
-            }
-          }
-
-          // Draw edges
-          for (const edge of edges) {
-            const src = nodeMap.get(edge.source);
-            const dst = nodeMap.get(edge.target);
-            if (!src || !dst) continue;
-
-            const isRelated =
-              !hoveredNode ||
-              edge.source === hoveredNode.id ||
-              edge.target === hoveredNode.id;
-
-            ctx.save();
-            if (edge.type === 'semantic') {
-              ctx.setLineDash([5 / zoom, 5 / zoom]);
-              ctx.strokeStyle = isRelated
-                ? hoveredNode
-                  ? 'rgba(129, 140, 248, 0.9)'
-                  : 'rgba(129, 140, 248, 0.45)'
-                : 'rgba(129, 140, 248, 0.1)';
-              ctx.lineWidth = (isRelated && hoveredNode ? 1.8 : 1.2) / zoom;
-            } else {
-              ctx.setLineDash([]);
-              ctx.strokeStyle = isRelated
-                ? hoveredNode
-                  ? 'rgba(226, 232, 240, 0.85)'
-                  : 'rgba(148, 163, 184, 0.5)'
-                : 'rgba(148, 163, 184, 0.1)';
-              ctx.lineWidth = (isRelated && hoveredNode ? 2.0 : 1.45) / zoom;
-            }
-
-            ctx.beginPath();
-            ctx.moveTo(src.x, src.y);
-            ctx.lineTo(dst.x, dst.y);
-            ctx.stroke();
-
-            // Subtle directional arrow for wikilinks
-            if (edge.type === 'wikilink' && isRelated) {
-              const angle = Math.atan2(dst.y - src.y, dst.x - src.x);
-              const tipX = dst.x - Math.cos(angle) * (dst.r + 4);
-              const tipY = dst.y - Math.sin(angle) * (dst.r + 4);
-              const arrowLen = 6 / zoom;
-              ctx.fillStyle = ctx.strokeStyle;
-              ctx.beginPath();
-              ctx.moveTo(tipX, tipY);
-              ctx.lineTo(
-                tipX - arrowLen * Math.cos(angle - Math.PI / 7),
-                tipY - arrowLen * Math.sin(angle - Math.PI / 7)
-              );
-              ctx.lineTo(
-                tipX - arrowLen * Math.cos(angle + Math.PI / 7),
-                tipY - arrowLen * Math.sin(angle + Math.PI / 7)
-              );
-              ctx.closePath();
-              ctx.fill();
-            }
-            ctx.restore();
-          }
-
-          // Draw nodes
-          const activeId = activeNoteRef.current;
-          const scopeSet = scopeSetRef.current;
-          const citedSet = citedSetRef.current;
-
-          for (const node of nodes) {
-            const isActive = node.id === activeId;
-            const isScoped = scopeSet.has(node.id);
-            const isCited = citedSet.has(node.id);
-            const isHovered = hoveredNode?.id === node.id;
-            const dimmed = hoveredNode !== null && !neighborSet.has(node.id);
-
-            ctx.save();
-            ctx.globalAlpha = dimmed ? 0.22 : 1;
-
-            // Outer highlight rings (cited -> scope -> active)
-            if (isCited) {
-              ctx.beginPath();
-              ctx.arc(node.x, node.y, node.r + 7, 0, Math.PI * 2);
-              ctx.strokeStyle = 'rgba(244, 114, 182, 0.85)';
-              ctx.lineWidth = 2 / zoom;
-              ctx.shadowColor = 'rgba(244, 114, 182, 0.7)';
-              ctx.shadowBlur = 12;
-              ctx.stroke();
-              ctx.shadowBlur = 0;
-            }
-
-            if (isScoped) {
-              ctx.beginPath();
-              ctx.arc(node.x, node.y, node.r + 4.5, 0, Math.PI * 2);
-              ctx.strokeStyle = 'rgba(99, 102, 241, 0.95)';
-              ctx.lineWidth = 2 / zoom;
-              ctx.shadowColor = 'rgba(99, 102, 241, 0.65)';
-              ctx.shadowBlur = 10;
-              ctx.stroke();
-              ctx.shadowBlur = 0;
-            }
-
-            if (isActive || isHovered) {
-              ctx.beginPath();
-              ctx.arc(node.x, node.y, node.r + 3, 0, Math.PI * 2);
-              ctx.strokeStyle = '#f8fafc';
-              ctx.lineWidth = 2.2 / zoom;
-              ctx.shadowColor = node.color;
-              ctx.shadowBlur = 16;
-              ctx.stroke();
-              ctx.shadowBlur = 0;
-            }
-
-            // Main node circle
-            ctx.beginPath();
-            ctx.arc(node.x, node.y, node.r, 0, Math.PI * 2);
-            ctx.fillStyle = node.color;
-            if (isActive || isScoped || isCited) {
-              ctx.shadowColor = node.color;
-              ctx.shadowBlur = 10;
-            }
-            ctx.fill();
-            ctx.shadowBlur = 0;
-
-            ctx.lineWidth = 1.4 / zoom;
-            ctx.strokeStyle = '#0b0e14';
-            ctx.stroke();
-
-            // Label
-            if (zoom >= 0.55 || isActive || isHovered || isScoped || isCited) {
-              const fontSize = Math.max(9.5, Math.min(13, 11.5 / Math.sqrt(zoom)));
-              ctx.font = `${isActive || isHovered ? '600' : '500'} ${fontSize}px Inter, system-ui, sans-serif`;
-              ctx.textAlign = 'center';
-              ctx.textBaseline = 'top';
-              const shortLabel =
-                node.label.length > 26 ? `${node.label.slice(0, 24)}…` : node.label;
-              const ty = node.y + node.r + 5;
-              // Crisp text halo
-              ctx.lineWidth = 3 / zoom;
-              ctx.strokeStyle = 'rgba(11, 14, 20, 0.9)';
-              ctx.strokeText(shortLabel, node.x, ty);
-              ctx.fillStyle = isActive || isHovered ? '#f8fafc' : '#cbd5e1';
-              ctx.fillText(shortLabel, node.x, ty);
-            }
-
-            ctx.restore();
-          }
-
-          ctx.restore();
+          alphaRef.current = stepGraphPhysics(
+            nodes,
+            edges,
+            nodeMap,
+            dragNodeRef.current,
+            alphaRef.current
+          );
+          renderGraphFrame(ctx, nodes, edges, nodeMap, {
+            camera: cameraRef.current,
+            size: sizeRef.current,
+            dpr: window.devicePixelRatio || 1,
+            hoveredNode: hoveredNodeRef.current,
+            activeNoteId: activeNoteRef.current,
+            scopeSet: scopeSetRef.current,
+            citedSet: citedSetRef.current,
+          });
         }
       }
 
@@ -507,29 +208,6 @@ export function GraphView({
     };
   }, []);
 
-  const screenToWorld = (sx: number, sy: number) => {
-    const { panX, panY, zoom } = cameraRef.current;
-    return {
-      wx: (sx - panX) / zoom,
-      wy: (sy - panY) / zoom,
-    };
-  };
-
-  const findNodeAt = (sx: number, sy: number): SimNode | null => {
-    const { wx, wy } = screenToWorld(sx, sy);
-    const pad = 6 / cameraRef.current.zoom;
-    const nodes = simNodesRef.current;
-    for (let i = nodes.length - 1; i >= 0; i--) {
-      const n = nodes[i];
-      const dx = wx - n.x;
-      const dy = wy - n.y;
-      if (dx * dx + dy * dy <= (n.r + pad) * (n.r + pad)) {
-        return n;
-      }
-    }
-    return null;
-  };
-
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -540,7 +218,7 @@ export function GraphView({
     lastPointerPosRef.current = { x: sx, y: sy };
     pointerMovedRef.current = false;
 
-    const hit = findNodeAt(sx, sy);
+    const hit = findNodeAt(simNodesRef.current, cameraRef.current, sx, sy);
     if (hit) {
       dragNodeRef.current = hit;
       alphaRef.current = Math.max(alphaRef.current, 0.35);
@@ -564,7 +242,7 @@ export function GraphView({
     }
 
     if (dragNodeRef.current) {
-      const { wx, wy } = screenToWorld(sx, sy);
+      const { wx, wy } = screenToWorld(cameraRef.current, sx, sy);
       dragNodeRef.current.x = wx;
       dragNodeRef.current.y = wy;
       dragNodeRef.current.vx = 0;
@@ -579,7 +257,7 @@ export function GraphView({
       cameraRef.current.panY += dy;
       scheduleRenderRef.current();
     } else {
-      const hit = findNodeAt(sx, sy);
+      const hit = findNodeAt(simNodesRef.current, cameraRef.current, sx, sy);
       const prevHit = hoveredNodeRef.current;
       hoveredNodeRef.current = hit;
       if (hit) {
