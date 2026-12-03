@@ -271,11 +271,17 @@ class VaultManager:
         candidate_dirs: list[Path] = [self.vault_dir]
         for rel in rel_paths or []:
             try:
-                note_path = self.resolve_path(rel)
+                raw_path = self.resolve_path(rel, require_extension=False)
+                if raw_path.is_dir():
+                    note_path = raw_path
+                    target_dir = raw_path
+                else:
+                    note_path = self.resolve_path(rel)
+                    target_dir = note_path.parent
             except ValueError:
                 continue
-            # Walk directories from vault root down to note's parent
-            rel_parent = note_path.parent.relative_to(self.vault_dir)
+            # Walk directories from vault root down to directory (or note's parent)
+            rel_parent = target_dir.relative_to(self.vault_dir)
             acc = self.vault_dir
             for part in rel_parent.parts:
                 acc = acc / part

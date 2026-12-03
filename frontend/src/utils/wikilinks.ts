@@ -25,7 +25,10 @@ export function preprocessWikilinks(markdown: string): string {
               const target = rawTarget.trim();
               const label = (rawAlias?.trim() || (rawHeading ? `${target}#${rawHeading.trim()}` : target));
               const safeLabel = label.replace(/\[/g, '\\[').replace(/\]/g, '\\]');
-              return `[${safeLabel}](wikilink://${encodeURIComponent(target)})`;
+              const encodedTarget = encodeURIComponent(target)
+                .replace(/\(/g, '%28')
+                .replace(/\)/g, '%29');
+              return `[${safeLabel}](wikilink://${encodedTarget})`;
             }
           );
         })

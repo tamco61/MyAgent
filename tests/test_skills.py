@@ -52,3 +52,67 @@ def test_dynamic_skill_selection_from_notebook_context(tmp_path: Path, skills_di
     )
     ids_inf = {s["id"] for s in spec_inflected["active_skills"]}
     assert {"economics", "geopolitics"} <= ids_inf
+
+    # Notebook binding alone (with no open note) should load _context.md rules and pinned skills
+    spec_notebook_only = registry.resolve_specialization(
+        vault=vault,
+        embedder=embedder,
+        query="Какие есть ограничения?",
+        active_note=None,
+        notebook="Robotics",
+    )
+    assert "robotics-it" in [s["id"] for s in spec_notebook_only["active_skills"]]
+    assert "Always examine actuator BOM." in spec_notebook_only["notebook_rules"]
+    assert "Robotics/_context.md" in spec_notebook_only["context_files"]
+
+
+def test_custom_skill_crud_and_fallback_protection(tmp_path: Path, skills_dir: Path) -> None:
+    vault = VaultManager(tmp_path / "vault")
+    vault.write_note("Research/Paper.md", "# Исследование\n\nГипотеза и эксперимент.")
+    registry = SkillRegistry(skills_dir)
+    embedder = LocalEmbedder(provider="hash")
+
+    created = registry.save_skill(
+        name="Научный рецензент",
+        icon="microscope",
+        description="Проверяет доказательность и методологию.",
+        folders=["research"],
+        keywords=["гипотеза", "эксперимент"],
+        instructions="# Роль рецензента\n\nВсегда требуй контрольную группу.",
+    )
+    assert created.id
+    assert created.name == "Научный рецензент"
+    assert created.icon == "microscope"
+    assert created.is_fallback is False
+    assert "контрольную группу" in created.instructions
+
+    spec = registry.resolve_specialization(
+        vault=vault,
+        embedder=embedder,
+        query="Оцени план работы",
+        active_note="Research/Paper.md",
+    )
+    assert created.id in [s["id"] for s in spec["active_skills"]]
+
+    updated = registry.save_skill(
+        skill_id=created.id,
+        must_exist=True,
+        name="Строгий рецензент",
+        icon="scale",
+        description="Обновлённое описание",
+        folders=["research"],
+        keywords=["гипотеза"],
+        instructions="# Новые инструкции\n\nПроверяй воспроизводимость.",
+    )
+    assert updated.id == created.id
+    assert updated.name == "Строгий рецензент"
+    assert "воспроизводимость" in updated.instructions
+
+    import pytest
+
+    with pytest.raises(ValueError):
+        registry.delete_skill("general-research")
+
+    assert registry.delete_skill(created.id) is True
+    assert registry.get_skill(created.id) is None
+    assert registry.delete_skill(created.id) is False

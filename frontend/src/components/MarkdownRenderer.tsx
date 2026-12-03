@@ -76,6 +76,11 @@ export function MarkdownRenderer({
               </a>
             );
           },
+          table: ({ children, ...props }) => (
+            <div className="obsidian-table-wrap">
+              <table {...props}>{children}</table>
+            </div>
+          ),
         }}
       >
         {processed}

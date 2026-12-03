@@ -3,16 +3,35 @@
 from __future__ import annotations
 
 import re
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+import yaml
 
 from backend.rag import LocalEmbedder
 from backend.vault import VaultManager, parse_frontmatter
 
 TOKEN_RE = re.compile(r"[A-Za-zА-Яа-яЁё0-9_-]{2,}", re.UNICODE)
+SKILL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,60}$")
+
+_CYRILLIC_MAP = {
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
+    "ж": "zh", "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m",
+    "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+    "ф": "f", "х": "h", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "sch",
+    "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+}
+
+
+def _slugify_skill_id(name: str) -> str:
+    translit = "".join(_CYRILLIC_MAP.get(ch, ch) for ch in name.strip().lower())
+    slug = re.sub(r"[^a-z0-9_-]+", "-", translit).strip("-_")
+    if not slug:
+        return f"role-{uuid.uuid4().hex[:8]}"
+    return slug[:56]
 
 
 @dataclass
@@ -46,8 +65,14 @@ class SkillRegistry:
             name = str(fm.get("name") or sid).strip()
             icon = str(fm.get("icon") or "sparkles").strip()
             description = str(fm.get("description") or "").strip()
-            keywords = [str(k).strip().lower() for k in (fm.get("keywords") or []) if str(k).strip()]
-            folders = [str(f).strip().lower() for f in (fm.get("folders") or []) if str(f).strip()]
+            raw_keywords = fm.get("keywords") or []
+            if isinstance(raw_keywords, str):
+                raw_keywords = [k.strip() for k in raw_keywords.split(",")]
+            keywords = [str(k).strip().lower() for k in raw_keywords if str(k).strip()]
+            raw_folders = fm.get("folders") or []
+            if isinstance(raw_folders, str):
+                raw_folders = [f.strip() for f in raw_folders.split(",")]
+            folders = [str(f).strip().lower() for f in raw_folders if str(f).strip()]
             is_fallback = bool(fm.get("fallback", False))
             skills.append(
                 SkillDefinition(
@@ -71,6 +96,98 @@ class SkillRegistry:
                 return sk
         return None
 
+    def save_skill(
+        self,
+        *,
+        name: str,
+        instructions: str,
+        description: str = "",
+        icon: str = "sparkles",
+        folders: list[str] | None = None,
+        keywords: list[str] | None = None,
+        skill_id: str | None = None,
+        must_exist: bool = False,
+    ) -> SkillDefinition:
+        """Create or update a role markdown file under skills_dir."""
+        clean_name = name.strip()
+        clean_instructions = instructions.strip()
+        if not clean_name:
+            raise ValueError("Укажите название роли.")
+        if not clean_instructions:
+            raise ValueError("Укажите инструкции (системный промпт) для роли.")
+
+        clean_icon = icon.strip() or "sparkles"
+        clean_desc = description.strip()
+        clean_folders = [f.strip().lower() for f in (folders or []) if f.strip()]
+        clean_keywords = [k.strip().lower() for k in (keywords or []) if k.strip()]
+
+        is_fallback = False
+        if must_exist:
+            if not skill_id:
+                raise ValueError("Укажите ID роли.")
+            existing = self.get_skill(skill_id)
+            if not existing:
+                raise FileNotFoundError(f"Роль не найдена: {skill_id}")
+            sid = existing.id
+            is_fallback = existing.is_fallback
+            target = (self.skills_dir / existing.path).resolve()
+        else:
+            existing_ids = {s.id.lower() for s in self.list_skills()}
+            if skill_id and skill_id.strip():
+                sid = skill_id.strip().lower()
+                if not SKILL_ID_RE.match(sid):
+                    raise ValueError(
+                        "ID роли может содержать только латинские буквы в нижнем регистре, цифры, '-' и '_'."
+                    )
+                if sid in existing_ids or (self.skills_dir / f"{sid}.md").exists():
+                    raise ValueError(f"Роль с ID «{sid}» уже существует.")
+            else:
+                base = _slugify_skill_id(clean_name)
+                sid = base
+                idx = 2
+                while sid.lower() in existing_ids or (self.skills_dir / f"{sid}.md").exists():
+                    sid = f"{base}-{idx}"
+                    idx += 1
+            target = (self.skills_dir / f"{sid}.md").resolve()
+
+        if not target.is_relative_to(self.skills_dir):
+            raise ValueError("Недопустимый путь файла роли.")
+
+        meta: dict[str, Any] = {
+            "id": sid,
+            "name": clean_name,
+            "icon": clean_icon,
+            "description": clean_desc,
+            "folders": clean_folders,
+            "keywords": clean_keywords,
+        }
+        if is_fallback:
+            meta["fallback"] = True
+
+        yaml_block = yaml.safe_dump(meta, allow_unicode=True, sort_keys=False).strip()
+        content = f"---\n{yaml_block}\n---\n\n{clean_instructions}\n"
+        target.write_text(content, encoding="utf-8")
+
+        saved = self.get_skill(sid)
+        if not saved:
+            raise RuntimeError(f"Не удалось перечитать сохранённую роль: {sid}")
+        return saved
+
+    def delete_skill(self, skill_id: str) -> bool:
+        """Delete a custom role markdown file (fallback roles are protected)."""
+        existing = self.get_skill(skill_id)
+        if not existing:
+            return False
+        if existing.is_fallback:
+            raise ValueError("Базовую роль нельзя удалить.")
+        target = (self.skills_dir / existing.path).resolve()
+        if not target.is_relative_to(self.skills_dir):
+            raise ValueError("Недопустимый путь файла роли.")
+        if not target.is_file():
+            return False
+        target.unlink()
+        return True
+
     def resolve_specialization(
         self,
         vault: VaultManager,
@@ -79,6 +196,7 @@ class SkillRegistry:
         active_note: str | None = None,
         scope_paths: list[str] | None = None,
         pinned_skills: list[str] | None = None,
+        notebook: str | None = None,
     ) -> dict[str, Any]:
         """Inspect notebook context + query and automatically select active skills."""
         all_skills = self.list_skills()
@@ -96,17 +214,26 @@ class SkillRegistry:
         for p in ([active_note] if active_note else []) + list(scope_paths or []):
             if p and p not in context_paths:
                 context_paths.append(p)
+        clean_nb = (notebook or "").strip().strip("/").replace("\\", "/")
+        if clean_nb and clean_nb not in context_paths:
+            context_paths.append(clean_nb)
 
         nb_ctx = vault.get_notebook_context(context_paths)
 
         # Build rich context sample from active/checked notes (titles, folders, tags, snippet)
         context_snippets: list[str] = []
         folder_hints: set[str] = set()
+        if clean_nb:
+            for part in clean_nb.lower().split("/"):
+                if part:
+                    folder_hints.add(part)
         tag_hints: set[str] = set()
         for rel in context_paths[:6]:
+            if not rel.lower().endswith(".md"):
+                continue
             try:
                 note = vault.read_note(rel)
-            except FileNotFoundError:
+            except (FileNotFoundError, ValueError):
                 continue
             folder = Path(rel).parent.as_posix().lower()
             if folder and folder != ".":

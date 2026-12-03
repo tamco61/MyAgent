@@ -11,6 +11,7 @@ import type {
   RagReindexResult,
   RagStats,
   SkillDef,
+  SkillUpsertPayload,
   SpecializationState,
   StoredChatMessage,
   TreeNode,
@@ -166,19 +167,46 @@ export async function listSkills(): Promise<{ skills: SkillDef[] }> {
   return requestJson<{ skills: SkillDef[] }>('/api/skills');
 }
 
-export async function previewSpecialization(payload: {
-  query?: string;
-  active_note?: string | null;
-  scope_paths: string[];
-  pinned_skills: string[];
-}): Promise<SpecializationState> {
+export async function createSkill(payload: SkillUpsertPayload): Promise<SkillDef> {
+  return requestJson<SkillDef>('/api/skills', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateSkill(skillId: string, payload: SkillUpsertPayload): Promise<SkillDef> {
+  return requestJson<SkillDef>(`/api/skills/${encodeURIComponent(skillId)}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteSkill(skillId: string): Promise<{ deleted: boolean; id: string }> {
+  return requestJson<{ deleted: boolean; id: string }>(
+    `/api/skills/${encodeURIComponent(skillId)}`,
+    { method: 'DELETE' }
+  );
+}
+
+export async function previewSpecialization(
+  payload: {
+    query?: string;
+    active_note?: string | null;
+    scope_paths: string[];
+    pinned_skills: string[];
+    notebook?: string | null;
+  },
+  signal?: AbortSignal
+): Promise<SpecializationState> {
   return requestJson<SpecializationState>('/api/skills/preview', {
     method: 'POST',
+    signal,
     body: JSON.stringify({
       query: payload.query ?? '',
       active_note: payload.active_note ?? null,
       scope_paths: payload.scope_paths,
       pinned_skills: payload.pinned_skills,
+      notebook: payload.notebook ?? null,
     }),
   });
 }
@@ -290,10 +318,10 @@ export async function streamChatTurn(
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
 
-    let sepIndex: number;
-    while ((sepIndex = buffer.indexOf('\n\n')) !== -1) {
-      const block = buffer.slice(0, sepIndex);
-      buffer = buffer.slice(sepIndex + 2);
+    let sepMatch: RegExpExecArray | null;
+    while ((sepMatch = /\r?\n\r?\n/.exec(buffer)) !== null) {
+      const block = buffer.slice(0, sepMatch.index);
+      buffer = buffer.slice(sepMatch.index + sepMatch[0].length);
       if (block.trim()) {
         processBlock(block);
       }

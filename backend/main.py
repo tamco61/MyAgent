@@ -57,6 +57,17 @@ class SpecializationPreviewRequest(BaseModel):
     active_note: str | None = None
     scope_paths: list[str] = Field(default_factory=list)
     pinned_skills: list[str] = Field(default_factory=list)
+    notebook: str | None = None
+
+
+class SkillUpsertRequest(BaseModel):
+    id: str | None = None
+    name: str
+    icon: str = "sparkles"
+    description: str = ""
+    folders: list[str] = Field(default_factory=list)
+    keywords: list[str] = Field(default_factory=list)
+    instructions: str
 
 
 class CreateSessionRequest(BaseModel):
@@ -119,7 +130,12 @@ def create_app(custom_settings: Settings | None = None, start_mcp: bool = True) 
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["http://localhost:5173", "http://127.0.0.1:5173", "*"],
+        allow_origins=[
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:8000",
+            "http://127.0.0.1:8000",
+        ],
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -141,7 +157,12 @@ def create_app(custom_settings: Settings | None = None, start_mcp: bool = True) 
 
     @app.post("/api/provider")
     def update_provider(req: ProviderUpdateRequest) -> dict[str, Any]:
+        switched = req.provider != svc.settings.active_provider
         svc.settings.override.provider = req.provider
+        if switched:
+            svc.settings.override.api_key = None
+            svc.settings.override.base_url = None
+            svc.settings.override.folder_id = None
         svc.settings.override.model = req.model.strip() if req.model and req.model.strip() else None
         if req.api_key is not None:
             svc.settings.override.api_key = req.api_key.strip() or None
@@ -154,15 +175,33 @@ def create_app(custom_settings: Settings | None = None, start_mcp: bool = True) 
     @app.post("/api/provider/models")
     async def list_provider_models(req: ProviderUpdateRequest) -> dict[str, Any]:
         """Query OpenAI-compatible /models endpoint for the requested preset without mutating active settings."""
+        clean_base_url = req.base_url.strip() if req.base_url and req.base_url.strip() else None
+        has_explicit_key = bool(req.api_key and req.api_key.strip())
+        if clean_base_url and req.provider != "ollama" and not has_explicit_key:
+            active_resolved = svc.settings.resolve_provider()
+            same_active_url = (
+                req.provider == svc.settings.active_provider
+                and clean_base_url.rstrip("/") == (active_resolved.get("base_url") or "").rstrip("/")
+            )
+            is_cloudru_default = (
+                req.provider == "cloudru"
+                and clean_base_url.rstrip("/") == "https://foundation-models.api.cloud.ru/v1"
+            )
+            if not same_active_url and not is_cloudru_default:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Для нестандартного base_url укажите свой API key.",
+                )
+
         probe_override = RuntimeProviderOverride(
             provider=req.provider,
             model=req.model.strip() if req.model and req.model.strip() else None,
             api_key=(
                 req.api_key.strip()
-                if req.api_key and req.api_key.strip()
+                if has_explicit_key and req.api_key
                 else (svc.settings.override.api_key if req.provider == svc.settings.active_provider else None)
             ),
-            base_url=req.base_url.strip() if req.base_url and req.base_url.strip() else None,
+            base_url=clean_base_url,
             folder_id=req.folder_id.strip() if req.folder_id and req.folder_id.strip() else None,
         )
         probe_settings = Settings(
@@ -226,11 +265,12 @@ def create_app(custom_settings: Settings | None = None, start_mcp: bool = True) 
     @app.delete("/api/vault/note")
     def delete_note(path: str = Query(...)) -> dict[str, Any]:
         try:
-            deleted = svc.vault.delete_note(path)
+            canonical = svc.vault.rel_str(svc.vault.resolve_path(path))
+            deleted = svc.vault.delete_note(canonical)
             if not deleted:
-                raise HTTPException(status_code=404, detail=f"Note not found: {path}")
-            svc.rag.sync_single_note(svc.vault, path)
-            return {"deleted": True, "path": path}
+                raise HTTPException(status_code=404, detail=f"Note not found: {canonical}")
+            svc.rag.sync_single_note(svc.vault, canonical)
+            return {"deleted": True, "path": canonical}
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -312,21 +352,67 @@ def create_app(custom_settings: Settings | None = None, start_mcp: bool = True) 
 
     # --- Skills & Dynamic Specialization Routes ---
 
+    def _serialize_skill(sk: Any) -> dict[str, Any]:
+        return {
+            "id": sk.id,
+            "name": sk.name,
+            "icon": sk.icon,
+            "description": sk.description,
+            "folders": sk.folders,
+            "keywords": sk.keywords,
+            "instructions": sk.instructions,
+            "is_fallback": sk.is_fallback,
+        }
+
     @app.get("/api/skills")
     def list_skills() -> dict[str, Any]:
-        items = [
-            {
-                "id": sk.id,
-                "name": sk.name,
-                "icon": sk.icon,
-                "description": sk.description,
-                "folders": sk.folders,
-                "keywords": sk.keywords,
-                "is_fallback": sk.is_fallback,
-            }
-            for sk in svc.skills.list_skills()
-        ]
-        return {"skills": items}
+        return {"skills": [_serialize_skill(sk) for sk in svc.skills.list_skills()]}
+
+    @app.post("/api/skills")
+    def create_skill(req: SkillUpsertRequest) -> dict[str, Any]:
+        try:
+            sk = svc.skills.save_skill(
+                name=req.name,
+                instructions=req.instructions,
+                description=req.description,
+                icon=req.icon,
+                folders=req.folders,
+                keywords=req.keywords,
+                skill_id=req.id,
+                must_exist=False,
+            )
+            return _serialize_skill(sk)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.put("/api/skills/{skill_id}")
+    def update_skill(skill_id: str, req: SkillUpsertRequest) -> dict[str, Any]:
+        try:
+            sk = svc.skills.save_skill(
+                name=req.name,
+                instructions=req.instructions,
+                description=req.description,
+                icon=req.icon,
+                folders=req.folders,
+                keywords=req.keywords,
+                skill_id=skill_id,
+                must_exist=True,
+            )
+            return _serialize_skill(sk)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/skills/{skill_id}")
+    def delete_skill(skill_id: str) -> dict[str, Any]:
+        try:
+            deleted = svc.skills.delete_skill(skill_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Skill not found: {skill_id}")
+        return {"deleted": True, "id": skill_id}
 
     @app.post("/api/skills/preview")
     def preview_specialization(req: SpecializationPreviewRequest) -> dict[str, Any]:
@@ -337,6 +423,7 @@ def create_app(custom_settings: Settings | None = None, start_mcp: bool = True) 
             active_note=req.active_note,
             scope_paths=req.scope_paths,
             pinned_skills=req.pinned_skills,
+            notebook=req.notebook,
         )
         return {
             "active_skills": spec["active_skills"],

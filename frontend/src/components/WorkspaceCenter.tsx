@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -39,10 +39,16 @@ interface WorkspaceCenterProps {
   onToggleSemantic: () => void;
   onRefreshGraph: () => void;
   onOpenNote: (path: string, switchToPreview?: boolean) => void;
+  onCloseNote: () => void;
   onSaveNote: (path: string, content: string) => Promise<void>;
   onOfferCreateNote: (target: string) => void;
   onOpenNewNote: () => void;
   onTagClick: (tag: string) => void;
+  onDirtyChange?: (dirty: boolean) => void;
+  sidebarOpen?: boolean;
+  chatOpen?: boolean;
+  onOpenSidebar?: () => void;
+  onOpenChat?: () => void;
 }
 
 export function WorkspaceCenter({
@@ -59,10 +65,16 @@ export function WorkspaceCenter({
   onToggleSemantic,
   onRefreshGraph,
   onOpenNote,
+  onCloseNote,
   onSaveNote,
   onOfferCreateNote,
   onOpenNewNote,
   onTagClick,
+  onDirtyChange,
+  sidebarOpen = true,
+  chatOpen = true,
+  onOpenSidebar,
+  onOpenChat,
 }: WorkspaceCenterProps) {
   const [draftContent, setDraftContent] = useState('');
   const [saving, setSaving] = useState(false);
@@ -74,10 +86,28 @@ export function WorkspaceCenter({
     setDraftContent(activeNote?.content ?? '');
     setMissingLinkTarget(null);
     setSaveFeedback(null);
+    setShowContextRules(false);
   }, [activeNote?.path, activeNote?.content]);
 
   const isDirty = Boolean(activeNote && draftContent !== activeNote.content);
-  const noteTitleByPath = new Map(notes.map((n) => [n.path, n.title]));
+  const noteTitleByPath = useMemo(
+    () => new Map(notes.map((n) => [n.path, n.title])),
+    [notes]
+  );
+
+  useEffect(() => {
+    onDirtyChange?.(isDirty);
+  }, [isDirty, onDirtyChange]);
+
+  useEffect(() => {
+    return () => {
+      onDirtyChange?.(false);
+    };
+  }, [onDirtyChange]);
+
+  const handleClose = () => {
+    onCloseNote();
+  };
 
   const handleSave = async () => {
     if (!activeNote || saving) return;
@@ -87,24 +117,31 @@ export function WorkspaceCenter({
       await onSaveNote(activeNote.path, draftContent);
       setSaveFeedback('Сохранено');
       window.setTimeout(() => setSaveFeedback(null), 2000);
+    } catch {
+      // Error toast is already surfaced by App.tsx
     } finally {
       setSaving(false);
     }
   };
 
   // Global Cmd/Ctrl+S shortcut in Edit mode
+  const saveShortcutRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  saveShortcutRef.current = (e: KeyboardEvent) => {
+    if (mode === 'edit' && activeNote) {
+      e.preventDefault();
+      void handleSave();
+    }
+  };
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
-        if (mode === 'edit' && activeNote) {
-          e.preventDefault();
-          void handleSave();
-        }
+        saveShortcutRef.current(e);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  });
+  }, []);
 
   const handleWikilinkClick = (target: string, resolvedPath: string | null) => {
     if (resolvedPath) {
@@ -126,34 +163,45 @@ export function WorkspaceCenter({
         <div className="flex items-center gap-2 min-w-[180px] flex-1">
           {activeNote ? (
             <>
-              <div
-                className="flex items-center gap-1 text-xs text-slate-400 min-w-0 truncate"
-                title={activeNote.path}
-              >
-                <FolderOpen
-                  className="w-3.5 h-3.5 shrink-0"
-                  style={{ color: folderColor?.hex ?? '#94a3b8' }}
-                />
-                {pathParts.map((part, idx) => {
-                  const isLast = idx === pathParts.length - 1;
-                  return (
-                    <span
-                      key={`${part}-${idx}`}
-                      className={`inline-flex items-center gap-1 ${
-                        isLast ? 'min-w-0' : 'shrink-0'
-                      }`}
-                    >
-                      {idx > 0 && <span className="text-slate-600">/</span>}
+              <div className="inline-flex items-center gap-1.5 min-w-0 max-w-full px-2 py-1 -ml-1 rounded-lg bg-slate-800/45 border border-slate-800/90">
+                <div
+                  className="flex items-center gap-1 text-xs text-slate-400 min-w-0 truncate"
+                  title={activeNote.path}
+                >
+                  <FolderOpen
+                    className="w-3.5 h-3.5 shrink-0"
+                    style={{ color: folderColor?.hex ?? '#94a3b8' }}
+                  />
+                  {pathParts.map((part, idx) => {
+                    const isLast = idx === pathParts.length - 1;
+                    return (
                       <span
-                        className={`truncate ${
-                          isLast ? 'text-slate-100 font-medium' : 'text-slate-400'
+                        key={`${part}-${idx}`}
+                        className={`inline-flex items-center gap-1 ${
+                          isLast ? 'min-w-0' : 'shrink-0'
                         }`}
                       >
-                        {part}
+                        {idx > 0 && <span className="text-slate-600">/</span>}
+                        <span
+                          className={`truncate ${
+                            isLast ? 'text-slate-100 font-medium' : 'text-slate-400'
+                          }`}
+                        >
+                          {part}
+                        </span>
                       </span>
-                    </span>
-                  );
-                })}
+                    );
+                  })}
+                </div>
+                <button
+                  type="button"
+                  onClick={handleClose}
+                  title="Закрыть заметку"
+                  aria-label="Закрыть заметку"
+                  className="p-0.5 rounded text-slate-500 hover:text-slate-100 hover:bg-slate-700/70 transition cursor-pointer shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
               </div>
 
               {activeNote.tags.length > 0 && (
@@ -177,57 +225,76 @@ export function WorkspaceCenter({
                 </div>
               )}
             </>
+          ) : mode === 'graph' ? (
+            <div className="inline-flex items-center gap-1.5 px-2 py-1 -ml-1 rounded-lg bg-slate-800/45 border border-slate-800/90 text-xs text-slate-200">
+              <Network className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+              <span className="font-medium">Граф связей Vault</span>
+              <button
+                type="button"
+                onClick={() => onModeChange('preview')}
+                title="Закрыть граф"
+                aria-label="Закрыть граф"
+                className="p-0.5 rounded text-slate-500 hover:text-slate-100 hover:bg-slate-700/70 transition cursor-pointer shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
           ) : (
             <div className="flex items-center gap-1.5 text-xs text-slate-400">
               <FileText className="w-3.5 h-3.5 text-slate-500" />
-              <span>{mode === 'graph' ? 'Граф связей Vault' : 'Выберите заметку слева'}</span>
+              <span>{sidebarOpen ? 'Выберите заметку слева' : 'Нет открытой заметки'}</span>
             </div>
           )}
         </div>
 
-        {/* Right: Mode Switcher + Context Toggle + Delete */}
-        <div className="flex items-center gap-2 shrink-0">
-          {/* Mode Switcher */}
-          <div className="inline-flex items-center p-0.5 rounded-lg bg-[#090c12] border border-slate-800 text-xs">
-            <button
-              type="button"
-              onClick={() => onModeChange('preview')}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md transition cursor-pointer ${
-                mode === 'preview'
-                  ? 'bg-slate-800 text-slate-100 shadow-sm'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              <Eye className="w-3.5 h-3.5" />
-              <span>Просмотр</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => onModeChange('edit')}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md transition cursor-pointer ${
-                mode === 'edit'
-                  ? 'bg-slate-800 text-slate-100 shadow-sm'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              <Edit3 className="w-3.5 h-3.5" />
-              <span>Редактор</span>
-              {isDirty && <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />}
-            </button>
-            <button
-              type="button"
-              onClick={() => onModeChange('graph')}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md transition cursor-pointer ${
-                mode === 'graph'
-                  ? 'bg-indigo-600/80 text-white shadow-sm'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              <Network className="w-3.5 h-3.5" />
-              <span>Граф связей</span>
-            </button>
+        {/* Right: Mode Switcher */}
+        {(activeNote || mode === 'graph') && (
+          <div className="flex items-center gap-2 shrink-0">
+            <div className="inline-flex items-center p-0.5 rounded-lg bg-[#090c12] border border-slate-800 text-xs">
+              {activeNote && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => onModeChange('preview')}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md transition cursor-pointer ${
+                      mode === 'preview'
+                        ? 'bg-slate-800 text-slate-100 shadow-sm'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    <span>Просмотр</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onModeChange('edit')}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md transition cursor-pointer ${
+                      mode === 'edit'
+                        ? 'bg-slate-800 text-slate-100 shadow-sm'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <Edit3 className="w-3.5 h-3.5" />
+                    <span>Редактор</span>
+                    {isDirty && <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />}
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={() => onModeChange('graph')}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md transition cursor-pointer ${
+                  mode === 'graph'
+                    ? 'bg-indigo-600/80 text-white shadow-sm'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Network className="w-3.5 h-3.5" />
+                <span>Граф связей</span>
+              </button>
+            </div>
           </div>
-        </div>
+        )}
       </div>
 
       {/* Missing Wikilink Create Prompt Banner */}
@@ -292,7 +359,16 @@ export function WorkspaceCenter({
                 Выберите заметку в левой панели, откройте Граф связей или создайте новую заметку.
               </p>
             </div>
-            <div className="flex items-center gap-2 pt-1">
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+              {!sidebarOpen && onOpenSidebar && (
+                <button
+                  type="button"
+                  onClick={onOpenSidebar}
+                  className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-200 cursor-pointer transition"
+                >
+                  Блокноты
+                </button>
+              )}
               <button
                 type="button"
                 onClick={onOpenNewNote}
@@ -307,6 +383,15 @@ export function WorkspaceCenter({
               >
                 Открыть граф
               </button>
+              {!chatOpen && onOpenChat && (
+                <button
+                  type="button"
+                  onClick={onOpenChat}
+                  className="px-3 py-1.5 rounded-lg bg-indigo-600/85 hover:bg-indigo-500 text-xs font-medium text-white cursor-pointer transition"
+                >
+                  Открыть чат
+                </button>
+              )}
             </div>
           </div>
         ) : mode === 'edit' ? (
@@ -316,7 +401,13 @@ export function WorkspaceCenter({
               <div className="text-[11px] text-slate-400 flex items-center gap-2">
                 <span className="font-mono text-slate-300">{activeNote.path}</span>
                 <span>·</span>
-                <span>{draftContent.split(/\s+/).filter(Boolean).length} слов</span>
+                <span>
+                  {draftContent
+                    .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '')
+                    .split(/\s+/)
+                    .filter(Boolean).length}{' '}
+                  слов
+                </span>
                 {isDirty && (
                   <span className="text-amber-300 text-[11px]">• не сохранено</span>
                 )}

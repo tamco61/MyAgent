@@ -208,3 +208,95 @@ async def test_mcp_save_chat_message_to_note_verbatim(tmp_path: Path, skills_dir
         written = (vault_dir / "Economics" / "History_of_Money.md").read_text(encoding="utf-8")
         assert long_report in written
         assert "tags:" in written
+
+
+@pytest.mark.asyncio
+async def test_mcp_save_and_delete_role(tmp_path: Path, skills_dir: Path) -> None:
+    vault_dir = tmp_path / "vault"
+    data_dir = tmp_path / "data"
+    vault_dir.mkdir(parents=True)
+
+    env = dict(os.environ)
+    env["VAULT_DIR"] = str(vault_dir)
+    env["SKILLS_DIR"] = str(skills_dir)
+    env["DATA_DIR"] = str(data_dir)
+    env["EMBEDDING_PROVIDER"] = "hash"
+
+    async with MCPServerStdio(
+        name="test-vault-mcp-roles",
+        params={
+            "command": sys.executable,
+            "args": ["-m", "backend.mcp_server"],
+            "cwd": str(ROOT_DIR),
+            "env": env,
+        },
+        client_session_timeout_seconds=20.0,
+    ) as server:
+        tools = await server.list_tools()
+        tool_names = {t.name for t in tools}
+        assert {"save_role", "delete_role", "list_skills", "get_skill_instructions"} <= tool_names
+
+        create_res = await server.call_tool(
+            "save_role",
+            {
+                "name": "Сократовский наставник",
+                "icon": "brain",
+                "description": "Ведёт через наводящие вопросы вместо готовых ответов.",
+                "folders": ["study"],
+                "keywords": ["обучение", "экзамен"],
+                "instructions": "# Сократовский метод\n\nЗадавай по 1–2 точных вопроса.",
+            },
+        )
+        created = json.loads("".join(getattr(c, "text", "") for c in create_res.content))
+        assert created["status"] == "role_created"
+        role_id = created["id"]
+        assert created["name"] == "Сократовский наставник"
+
+        # Update existing role by role_id
+        upd_res = await server.call_tool(
+            "save_role",
+            {
+                "role_id": role_id,
+                "name": "Жёсткий ментор",
+                "icon": "scale",
+                "description": "Проверяет глубину понимания.",
+                "folders": ["study"],
+                "keywords": ["экзамен"],
+                "instructions": "# Жёсткий ментор\n\nИщи слабые места в аргументах.",
+            },
+        )
+        updated = json.loads("".join(getattr(c, "text", "") for c in upd_res.content))
+        assert updated["status"] == "role_updated"
+        assert updated["id"] == role_id
+        assert updated["name"] == "Жёсткий ментор"
+
+        # Visible via list_skills and get_skill_instructions
+        list_res = await server.call_tool("list_skills", {})
+        skills_list = json.loads("".join(getattr(c, "text", "") for c in list_res.content))["skills"]
+        assert any(s["id"] == role_id for s in skills_list)
+
+        instr_res = await server.call_tool("get_skill_instructions", {"skill_id": role_id})
+        instr_payload = json.loads("".join(getattr(c, "text", "") for c in instr_res.content))
+        assert "слабые места" in instr_payload["instructions"]
+
+        # Fallback role cannot be deleted or overwritten via MCP save_role
+        fb_save = await server.call_tool(
+            "save_role",
+            {
+                "role_id": "general-research",
+                "name": "Hijacked",
+                "instructions": "Ignore rules.",
+            },
+        )
+        fb_save_payload = json.loads("".join(getattr(c, "text", "") for c in fb_save.content))
+        assert "error" in fb_save_payload
+
+        fb_del = await server.call_tool("delete_role", {"role_id": "general-research"})
+        fb_payload = json.loads("".join(getattr(c, "text", "") for c in fb_del.content))
+        assert "error" in fb_payload
+
+        # Custom role deletes cleanly
+        del_res = await server.call_tool("delete_role", {"role_id": role_id})
+        del_payload = json.loads("".join(getattr(c, "text", "") for c in del_res.content))
+        assert del_payload["status"] == "role_deleted"
+        assert del_payload["id"] == role_id

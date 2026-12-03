@@ -144,7 +144,18 @@ export interface SkillDef {
   description: string;
   folders: string[];
   keywords: string[];
+  instructions?: string;
   is_fallback: boolean;
+}
+
+export interface SkillUpsertPayload {
+  id?: string;
+  name: string;
+  icon: string;
+  description: string;
+  folders: string[];
+  keywords: string[];
+  instructions: string;
 }
 
 export interface ActiveSkill {
@@ -241,6 +252,9 @@ export type ChatStreamEvent =
     }
   | {
       type: 'vault_updated';
+    }
+  | {
+      type: 'skills_updated';
     }
   | {
       type: 'done';

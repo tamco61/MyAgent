@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import html
+import ipaddress
 import json
 import os
 import re
+import socket
 import sys
 import xml.etree.ElementTree as ET
 from collections.abc import AsyncIterator
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urljoin, urlparse
 
 import httpx
 from agents import Agent, OpenAIChatCompletionsModel, Runner, function_tool, set_tracing_disabled
@@ -19,7 +21,7 @@ from agents.mcp import MCPServerStdio
 from openai.types.responses import ResponseTextDeltaEvent
 
 from backend.config import Settings
-from backend.rag import LocalEmbedder, RagEngine
+from backend.rag import RagEngine
 from backend.skills import SkillRegistry
 from backend.vault import VaultManager
 
@@ -115,19 +117,91 @@ async def _web_search_impl(query: str) -> str:
         return json.dumps({"query": query, "error": f"Web search unavailable: {exc}", "results": []}, ensure_ascii=False)
 
 
+_MAX_FETCH_BYTES = 512 * 1024
+
+
+def _validate_public_url(url: str) -> None:
+    """Block SSRF against loopback, private, link-local, and non-HTTP URLs."""
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("Only http/https URLs are allowed.")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ValueError("Invalid URL hostname.")
+    if host == "localhost" or host.endswith(".local") or host.endswith(".internal"):
+        raise ValueError(f"Access to internal host {host!r} is blocked.")
+
+    def _check_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> None:
+        if (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        ):
+            raise ValueError(f"Access to private/local IP {ip_obj} is blocked.")
+
+    try:
+        ip_literal = ipaddress.ip_address(host)
+    except ValueError:
+        ip_literal = None
+
+    if ip_literal is not None:
+        _check_ip(ip_literal)
+        return
+
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise ValueError(f"Could not resolve host {host!r}: {exc}") from exc
+
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        addr_str = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            _check_ip(ipaddress.ip_address(addr_str))
+        except ValueError as exc:
+            if "is blocked" in str(exc):
+                raise
+
+
 async def _fetch_webpage_impl(url: str) -> str:
-    if not url.startswith(("http://", "https://")):
-        return json.dumps({"error": "Only http/https URLs are allowed."}, ensure_ascii=False)
     headers = {"User-Agent": "SynapseVaultResearch/1.0 (https://github.com/local)"}
     try:
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True, headers=headers) as client:
-            resp = await client.get(url)
-            resp.raise_for_status()
-            raw = resp.text
-            cleaned = re.sub(r"<(script|style|noscript)[^>]*>.*?</\1>", " ", raw, flags=re.DOTALL | re.IGNORECASE)
-            text = html.unescape(TAG_STRIP_RE.sub(" ", cleaned))
-            text = WHITESPACE_RE.sub(" ", text).strip()
-            return json.dumps({"url": str(resp.url), "excerpt": text[:5000]}, ensure_ascii=False, indent=2)
+        current_url = url
+        raw_bytes = bytearray()
+        final_url = url
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False, headers=headers) as client:
+            for _ in range(4):
+                _validate_public_url(current_url)
+                async with client.stream("GET", current_url) as resp:
+                    if resp.status_code in (301, 302, 303, 307, 308):
+                        location = resp.headers.get("location")
+                        if not location:
+                            raise ValueError("Redirect missing Location header.")
+                        current_url = urljoin(current_url, location)
+                        continue
+                    resp.raise_for_status()
+                    final_url = str(resp.url)
+                    async for chunk in resp.aiter_bytes():
+                        remaining = _MAX_FETCH_BYTES - len(raw_bytes)
+                        if remaining <= 0:
+                            break
+                        raw_bytes.extend(chunk[:remaining])
+                        if len(raw_bytes) >= _MAX_FETCH_BYTES:
+                            break
+                    break
+            else:
+                raise ValueError("Too many redirects.")
+
+        raw = raw_bytes.decode("utf-8", errors="replace")
+        cleaned = re.sub(r"<(script|style|noscript)[^>]*>.*?</\1>", " ", raw, flags=re.DOTALL | re.IGNORECASE)
+        text = html.unescape(TAG_STRIP_RE.sub(" ", cleaned))
+        text = WHITESPACE_RE.sub(" ", text).strip()
+        return json.dumps({"url": final_url, "excerpt": text[:5000]}, ensure_ascii=False, indent=2)
     except Exception as exc:
         return json.dumps({"url": url, "error": str(exc)}, ensure_ascii=False)
 
@@ -188,11 +262,17 @@ class VaultMCPManager:
                     self.server = None
 
     async def get_server(self) -> MCPServerStdio:
-        if self.server is None or getattr(self.server, "session", None) is None:
-            await self.stop()
-            await self.start()
-        assert self.server is not None
-        return self.server
+        async with self._lock:
+            if self.server is None or getattr(self.server, "session", None) is None:
+                if self.server is not None:
+                    try:
+                        await self.server.cleanup()
+                    finally:
+                        self.server = None
+                srv = self._build_server()
+                await srv.connect()
+                self.server = srv
+            return self.server
 
 
 def _unwrap_mcp_output_text(raw_output: Any) -> str:
@@ -217,8 +297,41 @@ def _unwrap_mcp_output_text(raw_output: Any) -> str:
     return json.dumps(raw_output, ensure_ascii=False, default=str)
 
 
-def _extract_citations_from_tool_output(raw_output: Any) -> list[str]:
-    """Pull cited note paths from MCP tool outputs (search_vault, read_note, etc.)."""
+_NOTE_CITATION_TOOLS = frozenset(
+    {
+        "read_note",
+        "search_vault",
+        "list_notes",
+        "write_or_update_note",
+        "save_chat_message_to_note",
+        "restore_note",
+    }
+)
+_NON_MUTATING_STATUSES = frozenset({"confirmation_required", "blocked_no_preview", "blocked_same_turn"})
+
+
+def _tool_output_succeeded(out_text: str) -> bool:
+    """Return True if a tool JSON response did not report an error or blocked confirmation."""
+    try:
+        parsed = json.loads(out_text)
+    except Exception:
+        return True
+    if not isinstance(parsed, dict):
+        return True
+    if parsed.get("error"):
+        return False
+    status = str(parsed.get("status") or "")
+    return status not in _NON_MUTATING_STATUSES
+
+
+def _extract_citations_from_tool_output(
+    raw_output: Any,
+    tool_name: str | None = None,
+) -> list[str]:
+    """Pull cited note paths from note-returning MCP tool outputs (search_vault, read_note, etc.)."""
+    if tool_name is not None and tool_name not in _NOTE_CITATION_TOOLS:
+        return []
+
     text = _unwrap_mcp_output_text(raw_output)
     found: list[str] = []
     try:
@@ -227,6 +340,8 @@ def _extract_citations_from_tool_output(raw_output: Any) -> list[str]:
         parsed = None
 
     if isinstance(parsed, dict):
+        if parsed.get("error") or str(parsed.get("status") or "") in _NON_MUTATING_STATUSES:
+            return []
         if isinstance(parsed.get("path"), str):
             found.append(parsed["path"])
         for hit in parsed.get("hits", []) if isinstance(parsed.get("hits"), list) else []:
@@ -316,10 +431,15 @@ def _build_system_instructions(
     enable_web: bool,
     vault_notes: list[dict[str, Any]] | None = None,
     session_id: str | None = None,
+    session_notebook: str | None = None,
 ) -> str:
     focus_lines = []
     if session_id:
         focus_lines.append(f"- ID текущей сессии чата: `{session_id}`")
+    if session_notebook:
+        focus_lines.append(
+            f"- Диалог привязан к блокноту: `{session_notebook}` (заметки в папке `{session_notebook}/` — приоритетный контекст блокнота)"
+        )
     if active_note:
         focus_lines.append(f"- Сейчас у пользователя открыта заметка: `{active_note}`")
     if scope_paths:
@@ -360,8 +480,9 @@ def _build_system_instructions(
 3. Если пользователь просит *сохранить уже сгенерированный в этом чате доклад или длинный ответ целиком*, не перепечатывай его вручную — сразу вызови `save_chat_message_to_note(note_path=..., session_id="{session_id or ''}", message_id=...)` (указав нужный `msg_id` из истории или `0` для последнего большого ответа). Для написания нового конспекта или добавления ссылки используй `write_or_update_note` с `[[wikilinks]]`.
 4. Для создания блокнотов используй `create_notebook`. Для удаления заметок (`delete_note`) или блокнотов (`delete_notebook`): **никогда** не передавай `confirm=True`, пока пользователь явно не подтвердил удаление конкретных путей. Сначала вызови инструмент с `confirm=False` (или перечисли точные файлы/содержимое блокнота и спроси подтверждение). Напоминай, что удалённые заметки и блокноты перемещаются в `.trash/` и их можно вернуть через `restore_note` / `restore_notebook`.
 5. Если пользователь говорит *«запомни для этого блокнота...»*, используй `update_notebook_context_rule`.
-6. Если тема в ходе диалога резко сменилась на дисциплину вне активных навыков, подгрузи нужный навык через `get_skill_instructions`.
-7. Стиль общения: живой интеллектуальный собеседник на языке пользователя (обычно русский) — с причинно-следственными цепочками, разными точками зрения и 1–2 интересными вопросами/развилками для продолжения диалога, а не сухой пересказ энциклопедии.
+6. Если пользователь просит **создать, настроить или изменить роль агента** (стиль общения, критика, ментор, редактор, аналитик под задачу) — при необходимости посмотри существующие через `list_skills` / `get_skill_instructions`, сформулируй чёткую методику и системный промпт, сохрани роль через `save_role` (или удали кастомную роль через `delete_role`, если пользователь явно просит её убрать) и коротко перечисли в ответе название роли, когда она включается автоматически и её ключевые принципы.
+7. Если тема в ходе диалога резко сменилась на дисциплину вне активных ролей, подгрузи нужную роль через `get_skill_instructions`.
+8. Стиль общения: живой интеллектуальный собеседник на языке пользователя (обычно русский) — с причинно-следственными цепочками, разными точками зрения и 1–2 интересными вопросами/развилками для продолжения диалога, а не сухой пересказ энциклопедии.
 
 ### Оглавление заметок в Vault
 {manifest_block}
@@ -390,6 +511,8 @@ async def stream_agent_turn(
 ) -> AsyncIterator[dict[str, Any]]:
     """Run one streaming ReAct turn and yield structured SSE events."""
     clean_scope = [p for p in (scope_paths or []) if p]
+    session_info = rag.get_session(session_id)
+    session_notebook = (session_info.get("notebook") or "").strip() if session_info else ""
 
     # 1. Resolve dynamic specialization from notebook context + query
     specialization = skills.resolve_specialization(
@@ -399,6 +522,7 @@ async def stream_agent_turn(
         active_note=active_note,
         scope_paths=clean_scope,
         pinned_skills=pinned_skills,
+        notebook=session_notebook or None,
     )
 
     yield {
@@ -453,6 +577,7 @@ async def stream_agent_turn(
         enable_web=enable_web,
         vault_notes=vault_notes,
         session_id=session_id,
+        session_notebook=session_notebook or None,
     )
     prompt_input = _format_history_prompt(history_before, user_message)
 
@@ -512,23 +637,27 @@ async def stream_agent_turn(
                     else:
                         tool_name = "tool"
 
-                    new_cites = _extract_citations_from_tool_output(item.output)
+                    new_cites = _extract_citations_from_tool_output(item.output, tool_name=tool_name)
                     for cp in new_cites:
                         if cp not in cited_paths:
                             cited_paths.append(cp)
 
-                    # Refresh index/UI if the agent modified vault files, notebooks, or context rules via MCP
-                    if tool_name in (
-                        "write_or_update_note",
-                        "update_notebook_context_rule",
-                        "save_chat_message_to_note",
-                        "delete_note",
-                        "restore_note",
-                        "create_notebook",
-                        "delete_notebook",
-                        "restore_notebook",
-                    ):
-                        yield {"type": "vault_updated"}
+                    # Refresh index/UI only if the tool succeeded with an actual mutation
+                    if _tool_output_succeeded(out_text):
+                        if tool_name in (
+                            "write_or_update_note",
+                            "update_notebook_context_rule",
+                            "save_chat_message_to_note",
+                            "delete_note",
+                            "restore_note",
+                            "create_notebook",
+                            "delete_notebook",
+                            "restore_notebook",
+                        ):
+                            yield {"type": "vault_updated"}
+
+                        if tool_name in ("save_role", "delete_role"):
+                            yield {"type": "skills_updated"}
 
                     yield {
                         "type": "tool_output",

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import re
 import sqlite3
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -20,7 +21,7 @@ from backend.vault import VaultManager, extract_tags, extract_title, parse_front
 
 HEADING_RE = re.compile(r"^(#{1,4})\s+(.+)$")
 TOKEN_RE = re.compile(r"[A-Za-zА-Яа-яЁё0-9_]{2,}", re.UNICODE)
-TAG_QUERY_RE = re.compile(r"(?:^|\s)#([A-Za-zА-Яа-яЁё0-9_/-]+)", re.UNICODE)
+TAG_QUERY_RE = re.compile(r'(?:^|\s)#(?:"([^"]+)"|([A-Za-zА-Яа-яЁё0-9_/-]+))', re.UNICODE)
 CYRILLIC_TOKEN_RE = re.compile(r"^[а-яё]+$")
 RU_INFLECTION_ENDINGS = frozenset("аеёийоуыьэюя")
 
@@ -282,15 +283,24 @@ class RagEngine:
         self.embedder = embedder
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(self.db_path, timeout=15.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
-        return conn
+        conn.execute("PRAGMA busy_timeout=15000")
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS meta (
@@ -365,15 +375,11 @@ class RagEngine:
         )
 
     def sync_vault(self, vault: VaultManager, force: bool = False) -> dict[str, Any]:
-        """Incrementally index modified/new notes and prune deleted notes."""
+        """Incrementally index modified/new notes and prune deleted notes without holding SQLite write locks during embedding."""
         self.embedder._ensure_init()
         current_sig = self.embedder.signature
         notes_list = vault.list_notes(include_context=False)
         vault_paths = {n["path"] for n in notes_list}
-
-        indexed_count = 0
-        skipped_count = 0
-        deleted_count = 0
 
         with self._connect() as conn:
             stored_sig = self._get_meta(conn, "embedding_signature")
@@ -386,8 +392,35 @@ class RagEngine:
                 for row in conn.execute("SELECT path, content_hash FROM notes").fetchall()
             }
 
-            # Remove deleted notes
-            for old_path in set(existing_rows.keys()) - vault_paths:
+        stale_paths = sorted(set(existing_rows.keys()) - vault_paths)
+        skipped_count = 0
+        prepared: list[dict[str, Any]] = []
+
+        # Read, chunk, and compute embeddings outside SQLite transactions
+        for n in notes_list:
+            rel_path = n["path"]
+            abs_path = vault.resolve_path(rel_path)
+            raw = abs_path.read_text(encoding="utf-8", errors="replace")
+            content_hash = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+            if not force and existing_rows.get(rel_path) == content_hash:
+                skipped_count += 1
+                continue
+
+            prepared.append(
+                self._prepare_note_payload(
+                    rel_path=rel_path,
+                    raw=raw,
+                    folder=n["folder"],
+                    updated_at=n["updated_at"],
+                    content_hash=content_hash,
+                )
+            )
+
+        deleted_count = 0
+        indexed_count = 0
+        with self._connect() as conn:
+            for old_path in stale_paths:
                 chunk_ids = [
                     r["id"]
                     for r in conn.execute("SELECT id FROM chunks WHERE note_path = ?", (old_path,)).fetchall()
@@ -397,17 +430,8 @@ class RagEngine:
                 conn.execute("DELETE FROM notes WHERE path = ?", (old_path,))
                 deleted_count += 1
 
-            for n in notes_list:
-                rel_path = n["path"]
-                abs_path = vault.resolve_path(rel_path)
-                raw = abs_path.read_text(encoding="utf-8", errors="replace")
-                content_hash = hashlib.sha256(raw.encode("utf-8")).hexdigest()
-
-                if not force and existing_rows.get(rel_path) == content_hash:
-                    skipped_count += 1
-                    continue
-
-                self._upsert_note_in_conn(conn, rel_path, raw, n["folder"], n["updated_at"], content_hash)
+            for item in prepared:
+                self._write_prepared_note_in_conn(conn, item)
                 indexed_count += 1
 
             self._set_meta(conn, "embedding_signature", current_sig)
@@ -425,38 +449,45 @@ class RagEngine:
         """Re-index a single note immediately after edit or save-from-chat."""
         self.embedder._ensure_init()
         abs_path = vault.resolve_path(rel_path)
+        canonical_rel = vault.rel_str(abs_path)
         if abs_path.name.startswith("_context"):
             return
-        with self._connect() as conn:
-            if not abs_path.is_file():
+
+        if not abs_path.is_file():
+            with self._connect() as conn:
                 chunk_ids = [
                     r["id"]
-                    for r in conn.execute("SELECT id FROM chunks WHERE note_path = ?", (rel_path,)).fetchall()
+                    for r in conn.execute("SELECT id FROM chunks WHERE note_path = ?", (canonical_rel,)).fetchall()
                 ]
                 for cid in chunk_ids:
                     conn.execute("DELETE FROM chunks_fts WHERE rowid = ?", (cid,))
-                conn.execute("DELETE FROM notes WHERE path = ?", (rel_path,))
-                return
+                conn.execute("DELETE FROM notes WHERE path = ?", (canonical_rel,))
+            return
 
-            raw = abs_path.read_text(encoding="utf-8", errors="replace")
-            content_hash = hashlib.sha256(raw.encode("utf-8")).hexdigest()
-            folder = Path(rel_path).parent.as_posix()
-            folder = "" if folder == "." else folder
-            self._upsert_note_in_conn(
-                conn, rel_path, raw, folder, abs_path.stat().st_mtime, content_hash
-            )
+        raw = abs_path.read_text(encoding="utf-8", errors="replace")
+        content_hash = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        folder = Path(canonical_rel).parent.as_posix()
+        folder = "" if folder == "." else folder
+        prepared = self._prepare_note_payload(
+            rel_path=canonical_rel,
+            raw=raw,
+            folder=folder,
+            updated_at=abs_path.stat().st_mtime,
+            content_hash=content_hash,
+        )
+        with self._connect() as conn:
+            self._write_prepared_note_in_conn(conn, prepared)
             self._set_meta(conn, "embedding_signature", self.embedder.signature)
             self._set_meta(conn, "chunker_version", CHUNKER_VERSION)
 
-    def _upsert_note_in_conn(
+    def _prepare_note_payload(
         self,
-        conn: sqlite3.Connection,
         rel_path: str,
         raw: str,
         folder: str,
         updated_at: float,
         content_hash: str,
-    ) -> None:
+    ) -> dict[str, Any]:
         fm, body = parse_frontmatter(raw)
         title = extract_title(rel_path, fm, body)
         tags = extract_tags(fm, body)
@@ -470,7 +501,20 @@ class RagEngine:
         else:
             centroid_blob = None
 
-        # Delete old chunks + FTS rows for this note
+        return {
+            "rel_path": rel_path,
+            "content_hash": content_hash,
+            "title": title,
+            "folder": folder,
+            "tags": tags,
+            "updated_at": updated_at,
+            "centroid_blob": centroid_blob,
+            "chunks": chunks,
+            "vectors": vectors,
+        }
+
+    def _write_prepared_note_in_conn(self, conn: sqlite3.Connection, item: dict[str, Any]) -> None:
+        rel_path = item["rel_path"]
         old_ids = [
             r["id"]
             for r in conn.execute("SELECT id FROM chunks WHERE note_path = ?", (rel_path,)).fetchall()
@@ -491,10 +535,18 @@ class RagEngine:
                 updated_at=excluded.updated_at,
                 centroid=excluded.centroid
             """,
-            (rel_path, content_hash, title, folder, json.dumps(tags, ensure_ascii=False), updated_at, centroid_blob),
+            (
+                rel_path,
+                item["content_hash"],
+                item["title"],
+                item["folder"],
+                json.dumps(item["tags"], ensure_ascii=False),
+                item["updated_at"],
+                item["centroid_blob"],
+            ),
         )
 
-        for chunk, vec in zip(chunks, vectors):
+        for chunk, vec in zip(item["chunks"], item["vectors"]):
             cur = conn.execute(
                 """
                 INSERT INTO chunks(note_path, chunk_index, heading, text, char_count, embedding)
@@ -542,7 +594,11 @@ class RagEngine:
             return False
 
         required_tags = list(
-            dict.fromkeys(m.group(1).strip().lower() for m in TAG_QUERY_RE.finditer(clean_query) if m.group(1).strip())
+            dict.fromkeys(
+                (m.group(1) or m.group(2) or "").strip().lower()
+                for m in TAG_QUERY_RE.finditer(clean_query)
+                if (m.group(1) or m.group(2) or "").strip()
+            )
         )
         text_query = TAG_QUERY_RE.sub(" ", clean_query).strip()
 
@@ -893,6 +949,27 @@ class RagEngine:
             "message_count": int(row["message_count"]),
         }
 
+    def get_session(self, session_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT id, title, created_at, updated_at, active_notes_json, notebook
+                FROM chat_sessions
+                WHERE id = ?
+                """,
+                (session_id,),
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            "id": row["id"],
+            "title": row["title"],
+            "notebook": row["notebook"] or "",
+            "active_notes": json.loads(row["active_notes_json"] or "[]"),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
     def get_session_messages(self, session_id: str) -> list[dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
@@ -1027,29 +1104,66 @@ class RagEngine:
                 return item
         return fallback
 
-    def get_latest_user_message_id(self) -> int:
-        """Return the highest stored user message ID across chat_messages (0 if none)."""
+    def get_latest_user_message(self) -> dict[str, Any]:
+        """Return {'id', 'session_id'} of the latest stored user message (0 / '' if none)."""
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT COALESCE(MAX(id), 0) AS max_id FROM chat_messages WHERE role = 'user'"
+                "SELECT id, session_id FROM chat_messages WHERE role = 'user' ORDER BY id DESC LIMIT 1"
             ).fetchone()
-        return int(row["max_id"]) if row else 0
+        if not row:
+            return {"id": 0, "session_id": ""}
+        return {"id": int(row["id"]), "session_id": str(row["session_id"] or "")}
 
-    def set_pending_delete(self, note_path: str, user_msg_id: int) -> None:
-        """Record the user message ID at which deletion preview was requested."""
+    def get_latest_user_message_id(self) -> int:
+        """Return the highest stored user message ID across chat_messages (0 if none)."""
+        return int(self.get_latest_user_message()["id"])
+
+    def count_user_messages_after(self, session_id: str, after_msg_id: int) -> int:
+        """Count user messages in the given session posted strictly after after_msg_id."""
         with self._connect() as conn:
-            self._set_meta(conn, f"pending_delete:{note_path}", str(int(user_msg_id)))
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM chat_messages WHERE session_id = ? AND role = 'user' AND id > ?",
+                (session_id, int(after_msg_id)),
+            ).fetchone()
+        return int(row["cnt"]) if row else 0
 
-    def get_pending_delete(self, note_path: str) -> int | None:
-        """Return stored user message ID for a pending delete preview, or None."""
+    def set_pending_delete(self, note_path: str, user_msg_id: int, session_id: str = "") -> None:
+        """Record the user message ID, session_id, and timestamp at which deletion preview was requested."""
+        payload = json.dumps({"msg_id": int(user_msg_id), "session_id": session_id, "ts": time.time()})
+        with self._connect() as conn:
+            self._set_meta(conn, f"pending_delete:{note_path}", payload)
+
+    def get_pending_delete_info(
+        self, note_path: str, ttl_seconds: float = 600.0
+    ) -> dict[str, Any] | None:
+        """Return pending delete info dict {'msg_id', 'session_id', 'ts'} or None if missing/expired."""
         with self._connect() as conn:
             val = self._get_meta(conn, f"pending_delete:{note_path}")
         if val is None:
             return None
         try:
-            return int(val)
+            parsed = json.loads(val)
+            if isinstance(parsed, dict) and "msg_id" in parsed:
+                ts = float(parsed.get("ts") or 0.0)
+                if ts > 0 and (time.time() - ts) > ttl_seconds:
+                    self.clear_pending_delete(note_path)
+                    return None
+                return {
+                    "msg_id": int(parsed["msg_id"]),
+                    "session_id": str(parsed.get("session_id") or ""),
+                    "ts": ts,
+                }
+        except (ValueError, TypeError):
+            pass
+        try:
+            return {"msg_id": int(val), "session_id": "", "ts": 0.0}
         except ValueError:
             return None
+
+    def get_pending_delete(self, note_path: str) -> int | None:
+        """Return stored user message ID for a pending delete preview, or None."""
+        info = self.get_pending_delete_info(note_path)
+        return int(info["msg_id"]) if info else None
 
     def clear_pending_delete(self, note_path: str) -> None:
         """Remove pending delete confirmation marker for a note."""

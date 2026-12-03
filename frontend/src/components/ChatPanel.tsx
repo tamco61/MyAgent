@@ -13,6 +13,7 @@ import {
   MessageSquarePlus,
   Pencil,
   Pin,
+  Plus,
   Search,
   Settings,
   SlidersHorizontal,
@@ -49,12 +50,16 @@ interface ChatPanelProps {
   activeNotebook: string;
   notes: NoteSummary[];
   folders: string[];
+  expanded?: boolean;
   onUpdateProvider: (payload: ProviderUpdatePayload) => Promise<void>;
   onSelectSession: (sessionId: string) => void;
   onCreateSession: () => void;
   onUpdateSession: (sessionId: string, payload: { title?: string; notebook?: string }) => Promise<void>;
   onDeleteSession: (sessionId: string) => void;
   onTogglePinSkill: (skillId: string) => void;
+  onClearPinnedSkills: () => void;
+  onCreateRole: () => void;
+  onEditRole: (role: SkillDef) => void;
   onToggleWeb: () => void;
   onSendMessage: (text: string) => Promise<void>;
   onStopStreaming: () => void;
@@ -376,12 +381,16 @@ export function ChatPanel({
   activeNotebook,
   notes,
   folders,
+  expanded = false,
   onUpdateProvider,
   onSelectSession,
   onCreateSession,
   onUpdateSession,
   onDeleteSession,
   onTogglePinSkill,
+  onClearPinnedSkills,
+  onCreateRole,
+  onEditRole,
   onToggleWeb,
   onSendMessage,
   onStopStreaming,
@@ -400,16 +409,21 @@ export function ChatPanel({
   const [savingMsgId, setSavingMsgId] = useState<string | number | null>(null);
   const [copiedMsgId, setCopiedMsgId] = useState<string | number | null>(null);
 
+  const messagesContainerRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const notebookPopoverRef = useRef<HTMLDivElement>(null);
   const skillsTriggerRef = useRef<HTMLButtonElement>(null);
   const skillsMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!historyOpen) {
-      bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+    if (historyOpen) return;
+    const el = messagesContainerRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distanceFromBottom < 140) {
+      bottomRef.current?.scrollIntoView({ behavior: isStreaming ? 'auto' : 'smooth' });
     }
-  }, [historyOpen, messages.length, messages[messages.length - 1]?.content]);
+  }, [historyOpen, isStreaming, messages.length, messages[messages.length - 1]?.content]);
 
   useEffect(() => {
     if (!activeNotebook && historyFilter === 'notebook') {
@@ -483,10 +497,12 @@ export function ChatPanel({
     setEditingSessionId(null);
   };
 
-  const noteTitleByPath = new Map(notes.map((n) => [n.path, n.title]));
+  const noteTitleByPath = useMemo(
+    () => new Map(notes.map((n) => [n.path, n.title])),
+    [notes]
+  );
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? sessions[0] ?? null;
   const currentSessionNotebook = (activeSession?.notebook ?? '').trim();
-  const activeSkillsCount = specialization.active_skills.length;
   const hasContextRules = specialization.context_files.length > 0;
 
   const notebookOptions = useMemo(() => {
@@ -536,7 +552,11 @@ export function ChatPanel({
   }, [sessions, historyQuery, historyFilter, activeNotebook]);
 
   return (
-    <aside className="w-full lg:w-[370px] xl:w-[430px] shrink-0 border-l border-slate-800/90 bg-[#0d1119] flex flex-col min-h-0 flex-1 lg:flex-none">
+    <aside
+      className={`w-full flex-1 min-w-0 bg-[#0d1119] flex flex-col min-h-0 ${
+        expanded ? '' : 'border-l border-slate-800/90'
+      }`}
+    >
       {/* Top Header Bar */}
       <div className="h-11 shrink-0 px-3 border-b border-slate-800/80 bg-[#0e121b] flex items-center justify-between gap-2">
         {historyOpen ? (
@@ -699,62 +719,65 @@ export function ChatPanel({
       {historyOpen ? (
         <div className="flex-1 flex flex-col min-h-0">
           {/* History Search & Filter */}
-          <div className="p-3 border-b border-slate-800/70 space-y-2 bg-[#0b0f17]">
-            <div className="relative">
-              <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                type="text"
-                value={historyQuery}
-                onChange={(e) => setHistoryQuery(e.target.value)}
-                placeholder="Поиск по диалогам..."
-                className="w-full pl-8 pr-7 py-1.5 rounded-lg bg-[#090c12] border border-slate-800 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500/70 transition"
-              />
-              {historyQuery && (
-                <button
-                  type="button"
-                  onClick={() => setHistoryQuery('')}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-200 cursor-pointer"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
+          <div className="p-3 border-b border-slate-800/70 bg-[#0b0f17]">
+            <div className={expanded ? 'max-w-3xl mx-auto w-full space-y-2' : 'w-full space-y-2'}>
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={historyQuery}
+                  onChange={(e) => setHistoryQuery(e.target.value)}
+                  placeholder="Поиск по диалогам..."
+                  className="w-full pl-8 pr-7 py-1.5 rounded-lg bg-[#090c12] border border-slate-800 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500/70 transition"
+                />
+                {historyQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setHistoryQuery('')}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-200 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+
+              {activeNotebook && (
+                <div className="flex items-center gap-1.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setHistoryFilter('notebook')}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border transition cursor-pointer ${
+                      historyFilter === 'notebook'
+                        ? 'bg-indigo-500/18 border-indigo-400/45 text-indigo-100'
+                        : 'bg-slate-900/70 border-slate-800 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${getFolderColor(activeNotebook).dotClass}`}
+                    />
+                    <span className="truncate max-w-[150px]">{activeNotebook}</span>
+                    <span className="text-[10px] opacity-75 tabular-nums">{activeNotebookCount}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setHistoryFilter('all')}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border transition cursor-pointer ${
+                      historyFilter === 'all'
+                        ? 'bg-indigo-500/18 border-indigo-400/45 text-indigo-100'
+                        : 'bg-slate-900/70 border-slate-800 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <span>Все</span>
+                    <span className="text-[10px] opacity-75 tabular-nums">{sessions.length}</span>
+                  </button>
+                </div>
               )}
             </div>
-
-            {activeNotebook && (
-              <div className="flex items-center gap-1.5 text-[11px]">
-                <button
-                  type="button"
-                  onClick={() => setHistoryFilter('notebook')}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border transition cursor-pointer ${
-                    historyFilter === 'notebook'
-                      ? 'bg-indigo-500/18 border-indigo-400/45 text-indigo-100'
-                      : 'bg-slate-900/70 border-slate-800 text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  <span
-                    className={`w-1.5 h-1.5 rounded-full ${getFolderColor(activeNotebook).dotClass}`}
-                  />
-                  <span className="truncate max-w-[150px]">{activeNotebook}</span>
-                  <span className="text-[10px] opacity-75 tabular-nums">{activeNotebookCount}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setHistoryFilter('all')}
-                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border transition cursor-pointer ${
-                    historyFilter === 'all'
-                      ? 'bg-indigo-500/18 border-indigo-400/45 text-indigo-100'
-                      : 'bg-slate-900/70 border-slate-800 text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  <span>Все</span>
-                  <span className="text-[10px] opacity-75 tabular-nums">{sessions.length}</span>
-                </button>
-              </div>
-            )}
           </div>
 
           {/* Grouped Sessions List */}
-          <div className="flex-1 overflow-y-auto p-3 space-y-4">
+          <div className="flex-1 overflow-y-auto p-3">
+            <div className={expanded ? 'max-w-3xl mx-auto w-full space-y-4' : 'w-full space-y-4'}>
             {groupedHistory.length === 0 ? (
               <div className="text-xs text-slate-500 text-center py-8">
                 {historyQuery ? 'Диалоги не найдены' : 'В этом блокноте пока нет диалогов'}
@@ -878,13 +901,14 @@ export function ChatPanel({
                 );
               })
             )}
+            </div>
           </div>
         </div>
       ) : (
         <>
 
       {/* Borderless Messages Timeline */}
-      <div className="flex-1 overflow-y-auto px-4 py-5 space-y-5">
+      <div ref={messagesContainerRef} className="flex-1 overflow-y-auto px-4 py-5">
         {messages.length === 0 ? (
           <div className="h-full flex flex-col items-center justify-center text-center px-3 space-y-4">
             <div className="w-9 h-9 rounded-xl bg-indigo-500/12 border border-indigo-400/25 flex items-center justify-center">
@@ -895,14 +919,24 @@ export function ChatPanel({
             </div>
             <div className="space-y-1">
               <h3 className="text-sm font-semibold text-slate-100">Synapse</h3>
-              <p className="text-xs text-slate-400 leading-relaxed max-w-[260px]">
+              <p
+                className={`text-xs text-slate-400 leading-relaxed ${
+                  expanded ? 'max-w-md' : 'max-w-[260px]'
+                }`}
+              >
                 Спрашивайте по заметкам, находите связи и сохраняйте выводы обратно в Vault.
               </p>
             </div>
-            <div className="w-full max-w-[280px] space-y-1.5 pt-1">
+            <div
+              className={`w-full space-y-1.5 pt-1 ${
+                expanded ? 'max-w-md' : 'max-w-[280px]'
+              }`}
+            >
               {[
                 'Найди связи между моими заметками',
-                'Сделай краткую выжимку по открытой заметке',
+                activeNotePath
+                  ? 'Сделай краткую выжимку по открытой заметке'
+                  : 'Какие главные темы и пробелы есть в моём Vault?',
                 'Разбери слабые места и противоречия в заметках',
               ].map((prompt) => (
                 <button
@@ -917,7 +951,8 @@ export function ChatPanel({
             </div>
           </div>
         ) : (
-          messages.map((msg) => {
+          <div className={expanded ? 'max-w-3xl mx-auto w-full space-y-5' : 'w-full space-y-5'}>
+          {messages.map((msg) => {
             if (msg.role === 'user') {
               return (
                 <div key={msg.id} className="flex justify-end">
@@ -1025,13 +1060,15 @@ export function ChatPanel({
                 )}
               </div>
             );
-          })
+          })}
+          </div>
         )}
         <div ref={bottomRef} />
       </div>
 
       {/* Unified Composer */}
       <div className="shrink-0 px-3 pb-3 pt-2 bg-[#0d1119] border-t border-slate-800/60">
+        <div className={expanded ? 'max-w-3xl mx-auto w-full' : 'w-full'}>
         <div className="rounded-2xl bg-[#121722] border border-slate-800/90 focus-within:border-indigo-500/60 transition">
           <textarea
             value={input}
@@ -1070,22 +1107,25 @@ export function ChatPanel({
                 ref={skillsTriggerRef}
                 type="button"
                 onClick={() => setSkillsMenuOpen((v) => !v)}
-                title="Навыки агента (skills/*.md) и правила блокнота (_context.md)"
-                aria-label="Навыки и контекст"
-                className={`h-7 px-2 inline-flex items-center gap-1 rounded-lg border text-[11px] cursor-pointer transition shrink-0 ${
-                  pinnedSkills.length > 0 || skillsMenuOpen || hasContextRules
+                title="Роли агента и правила блокнота"
+                aria-label="Роли агента и правила блокнота"
+                className={`h-7 px-2 inline-flex items-center gap-1.5 rounded-lg border text-[11px] cursor-pointer transition shrink-0 ${
+                  pinnedSkills.length > 0 || skillsMenuOpen
                     ? 'bg-indigo-500/15 border-indigo-400/40 text-indigo-200'
-                    : 'bg-transparent hover:bg-slate-800/70 border-transparent text-slate-400 hover:text-slate-200'
+                    : hasContextRules
+                      ? 'bg-slate-800/70 hover:bg-slate-800 border-slate-700/70 text-slate-200'
+                      : 'bg-transparent hover:bg-slate-800/70 border-transparent text-slate-400 hover:text-slate-200'
                 }`}
               >
-                <SlidersHorizontal className="w-3.5 h-3.5" />
-                {(pinnedSkills.length > 0 || activeSkillsCount > 0) && (
-                  <span className="text-[10px] font-medium tabular-nums">
-                    {pinnedSkills.length > 0 ? pinnedSkills.length : activeSkillsCount}
-                  </span>
-                )}
+                <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  {pinnedSkills.length > 0 ? `Роли · ${pinnedSkills.length}` : 'Авто'}
+                </span>
                 {hasContextRules && (
-                  <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0" />
+                  <span
+                    className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"
+                    title={`Подключены правила: ${specialization.context_files.join(', ')}`}
+                  />
                 )}
               </button>
             </div>
@@ -1093,105 +1133,173 @@ export function ChatPanel({
             {skillsMenuOpen && (
               <div
                 ref={skillsMenuRef}
-                className="absolute left-0 right-0 bottom-full mb-2 rounded-xl bg-[#131824] border border-slate-700/80 shadow-2xl p-3 z-50 space-y-3"
+                className="absolute left-0 bottom-full mb-2 w-full sm:w-[370px] max-w-full rounded-xl bg-[#131824] border border-slate-700/80 shadow-2xl p-3 z-50 space-y-2.5"
               >
-                    {/* Active Skills Summary */}
-                    {specialization.active_skills.length > 0 && (
-                      <div className="space-y-1.5">
-                        <div className="text-[10px] uppercase tracking-wider text-slate-500">
-                          Активны сейчас
-                        </div>
-                        <div className="flex flex-wrap gap-1.5">
-                          {specialization.active_skills.map((sk) => (
-                            <span
-                              key={sk.id}
-                              title={`${sk.description}\nОснование: ${sk.reason}`}
-                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px] ${
-                                sk.pinned
-                                  ? 'bg-indigo-500/20 border-indigo-400/50 text-indigo-100'
-                                  : 'bg-slate-800/90 border-slate-700/80 text-slate-200'
-                              }`}
-                            >
-                              <SkillIcon name={sk.icon} className="w-3 h-3 text-cyan-300 shrink-0" />
-                              <span>{sk.name}</span>
-                            </span>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    {/* All Skills List (Pin / Unpin) */}
-                    <div className="space-y-1.5">
-                      <div className="text-[11px] font-semibold text-slate-200 flex items-center justify-between">
-                        <span>Навыки (skills/*.md)</span>
-                        <span className="text-[10px] font-normal text-slate-400">
-                          Закрепление
+                {/* Header & Mode */}
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-xs font-semibold text-slate-100">
+                        Роли агента
+                      </span>
+                      {pinnedSkills.length === 0 && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-slate-800 text-slate-300">
+                          Автоподбор
                         </span>
-                      </div>
-                      <div className="max-h-52 overflow-y-auto space-y-1">
-                        {allSkills.map((sk) => {
-                          const isPinned = pinnedSkills.includes(sk.id);
-                          const isActive = specialization.active_skills.some((a) => a.id === sk.id);
-                          return (
-                            <button
-                              key={sk.id}
-                              type="button"
-                              onClick={() => onTogglePinSkill(sk.id)}
-                              className={`w-full text-left p-2 rounded-lg border transition cursor-pointer flex items-start gap-2 ${
-                                isPinned
-                                  ? 'bg-indigo-500/18 border-indigo-400/45'
-                                  : isActive
-                                    ? 'bg-slate-800/70 border-slate-700/80'
-                                    : 'bg-slate-900/60 border-slate-800/80 hover:border-slate-700'
-                              }`}
-                            >
-                              <SkillIcon
-                                name={sk.icon}
-                                className="w-3.5 h-3.5 text-cyan-300 mt-0.5 shrink-0"
-                              />
-                              <div className="min-w-0 flex-1">
-                                <div className="flex items-center justify-between gap-1">
-                                  <span className="text-[11px] font-medium text-slate-100 truncate">
-                                    {sk.name}
-                                  </span>
-                                  <Pin
-                                    className={`w-3 h-3 shrink-0 ${
-                                      isPinned ? 'text-indigo-300' : 'text-slate-600'
-                                    }`}
-                                  />
-                                </div>
-                                <p className="text-[10px] text-slate-400 line-clamp-2 mt-0.5 leading-snug">
-                                  {sk.description}
-                                </p>
-                              </div>
-                            </button>
-                          );
-                        })}
-                      </div>
+                      )}
                     </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {pinnedSkills.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={onClearPinnedSkills}
+                          className="text-[11px] text-indigo-300 hover:text-indigo-200 hover:underline cursor-pointer transition"
+                        >
+                          Сбросить в Авто
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSkillsMenuOpen(false);
+                          onCreateRole();
+                        }}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/40 text-[11px] font-medium text-indigo-100 cursor-pointer transition"
+                      >
+                        <Plus className="w-3 h-3" />
+                        <span>Новая</span>
+                      </button>
+                    </div>
+                  </div>
+                  <p className="text-[11px] text-slate-400 leading-snug">
+                    {pinnedSkills.length === 0
+                      ? 'Агент сам выбирает стиль ответа по блокноту и вопросу. Нажмите на роль, чтобы закрепить её постоянно.'
+                      : 'Закреплённые роли активны всегда; остальные могут подключаться по теме блокнота.'}
+                  </p>
+                </div>
 
-                    {/* Active _context.md Rules */}
-                    {hasContextRules && (
-                      <div className="pt-2 border-t border-slate-800/80 space-y-1">
-                        <div className="flex items-center gap-1.5 text-[11px] font-medium text-amber-200">
-                          <Settings className="w-3 h-3 text-amber-400 shrink-0" />
-                          <span className="truncate">
-                            Правила ({specialization.context_files.join(', ')})
-                          </span>
-                        </div>
-                        {specialization.notebook_rules ? (
-                          <pre className="text-[10px] font-mono text-slate-300 bg-[#090c12] rounded p-2 whitespace-pre-wrap max-h-28 overflow-y-auto">
-                            {specialization.notebook_rules}
-                          </pre>
-                        ) : (
-                          <p className="text-[10px] text-slate-400">
-                            Правила загружены из контекста блокнота.
-                          </p>
-                        )}
+                {/* Unified Roles List */}
+                <div className="max-h-[340px] overflow-y-auto space-y-1.5 pr-0.5">
+                  {allSkills.map((sk) => {
+                    const isPinnedByUser = pinnedSkills.includes(sk.id);
+                    const activeEntry = specialization.active_skills.find((a) => a.id === sk.id);
+                    const isPinnedByNotebook = Boolean(activeEntry?.pinned && !isPinnedByUser);
+                    const isAutoActive = Boolean(activeEntry && !isPinnedByUser && !isPinnedByNotebook);
+
+                    return (
+                      <div
+                        key={sk.id}
+                        className={`group w-full rounded-lg border transition flex items-start gap-1.5 p-2.5 ${
+                          isPinnedByUser
+                            ? 'bg-indigo-500/15 border-indigo-400/45'
+                            : isPinnedByNotebook
+                              ? 'bg-amber-500/10 border-amber-500/35'
+                              : isAutoActive
+                                ? 'bg-slate-800/75 border-cyan-500/30'
+                                : 'bg-slate-900/55 border-slate-800/80 hover:border-slate-700'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => onTogglePinSkill(sk.id)}
+                          className="flex-1 min-w-0 text-left flex items-start gap-2.5 cursor-pointer"
+                        >
+                          <SkillIcon
+                            name={sk.icon}
+                            className="w-3.5 h-3.5 text-cyan-300 mt-0.5 shrink-0"
+                          />
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[11px] font-medium text-slate-100 truncate">
+                                {sk.name}
+                              </span>
+                              {isPinnedByUser ? (
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-500/25 text-[10px] font-medium text-indigo-100 shrink-0">
+                                  <Pin className="w-2.5 h-2.5" />
+                                  Закреплена
+                                </span>
+                              ) : isPinnedByNotebook ? (
+                                <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-[10px] font-medium text-amber-200 shrink-0">
+                                  Из _context.md
+                                </span>
+                              ) : isAutoActive ? (
+                                <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 text-[10px] font-medium text-cyan-200 shrink-0">
+                                  Авто
+                                </span>
+                              ) : (
+                                <Pin className="w-3 h-3 text-slate-500 opacity-0 group-hover:opacity-100 transition shrink-0" />
+                              )}
+                            </div>
+                            {sk.description && (
+                              <p className="text-[10px] text-slate-400 line-clamp-2 leading-snug">
+                                {sk.description}
+                              </p>
+                            )}
+                            {activeEntry?.reason && !isPinnedByUser && (
+                              <div
+                                className={`text-[10px] truncate ${
+                                  isPinnedByNotebook ? 'text-amber-300/80' : 'text-cyan-300/80'
+                                }`}
+                              >
+                                Активна: {activeEntry.reason}
+                              </div>
+                            )}
+                          </div>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSkillsMenuOpen(false);
+                            onEditRole(sk);
+                          }}
+                          title={`Редактировать роль «${sk.name}»`}
+                          aria-label={`Редактировать роль ${sk.name}`}
+                          className="p-1 rounded-md text-slate-400 hover:text-slate-100 hover:bg-slate-700/70 opacity-85 group-hover:opacity-100 focus:opacity-100 transition cursor-pointer shrink-0"
+                        >
+                          <Pencil className="w-3 h-3" />
+                        </button>
                       </div>
+                    );
+                  })}
+                </div>
+
+                {/* Active _context.md Rules */}
+                {hasContextRules && (
+                  <div className="pt-2 border-t border-slate-800/80 space-y-1.5">
+                    <div className="flex items-center gap-1.5 text-[11px] font-medium text-amber-200">
+                      <Settings className="w-3 h-3 text-amber-400 shrink-0" />
+                      <span>Правила блокнота</span>
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {specialization.context_files.map((cf) => (
+                        <button
+                          key={cf}
+                          type="button"
+                          onClick={() => {
+                            onOpenNote(cf);
+                            setSkillsMenuOpen(false);
+                          }}
+                          title={`Открыть ${cf}`}
+                          className="px-1.5 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 font-mono text-[10px] text-amber-200 cursor-pointer transition"
+                        >
+                          {cf}
+                        </button>
+                      ))}
+                    </div>
+                    {specialization.notebook_rules ? (
+                      <pre className="text-[10px] font-mono text-slate-300 bg-[#090c12] rounded p-2 whitespace-pre-wrap max-h-28 overflow-y-auto">
+                        {specialization.notebook_rules}
+                      </pre>
+                    ) : (
+                      <p className="text-[10px] text-slate-400">
+                        Правила загружены из контекста блокнота.
+                      </p>
                     )}
                   </div>
                 )}
+              </div>
+            )}
 
             {isStreaming ? (
               <button
@@ -1216,6 +1324,7 @@ export function ChatPanel({
               </button>
             )}
           </div>
+        </div>
         </div>
       </div>
         </>

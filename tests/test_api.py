@@ -75,6 +75,64 @@ def test_api_end_to_end_without_llm_key(tmp_path: Path, skills_dir: Path) -> Non
         assert spec.status_code == 200
         assert any(s["id"] == "economics" for s in spec.json()["active_skills"])
 
+        # Custom role CRUD + fallback delete guard
+        role_create = client.post(
+            "/api/skills",
+            json={
+                "name": "Редактор текстов",
+                "icon": "pen-tool",
+                "description": "Сокращает воду и правит стиль.",
+                "folders": ["inbox"],
+                "keywords": ["текст", "редактура"],
+                "instructions": "Пиши коротко и ясно.",
+            },
+        )
+        assert role_create.status_code == 200
+        role_id = role_create.json()["id"]
+        assert role_create.json()["instructions"] == "Пиши коротко и ясно."
+
+        role_update = client.put(
+            f"/api/skills/{role_id}",
+            json={
+                "name": "Главный редактор",
+                "icon": "book-open",
+                "description": "Жёсткая редактура",
+                "folders": ["inbox"],
+                "keywords": ["текст"],
+                "instructions": "Убирай канцеляризмы.",
+            },
+        )
+        assert role_update.status_code == 200
+        assert role_update.json()["name"] == "Главный редактор"
+        assert "канцеляризмы" in role_update.json()["instructions"]
+
+        assert client.delete("/api/skills/general-research").status_code == 400
+        role_del = client.delete(f"/api/skills/{role_id}")
+        assert role_del.status_code == 200
+        assert role_del.json()["deleted"] is True
+
+        # CORS should not reflect arbitrary external origins
+        cors_bad = client.get("/api/health", headers={"Origin": "https://evil.example"})
+        assert "access-control-allow-origin" not in cors_bad.headers
+
+        # /api/provider/models must block arbitrary base_url on preset providers without explicit api_key
+        probe_block = client.post(
+            "/api/provider/models",
+            json={"provider": "gemini", "base_url": "https://attacker.tld"},
+        )
+        assert probe_block.status_code == 400
+
+        # Non-canonical DELETE /api/vault/note path (without .md) must remove note from RAG too
+        assert client.post(
+            "/api/vault/note",
+            json={"path": "Inbox/Transient_Unnormalized.md", "content": "# Transient Unnormalized\n\nUniqueRagToken9988."},
+        ).status_code == 200
+        assert client.get("/api/rag/search", params={"q": "UniqueRagToken9988"}).json()["hits"]
+        del_unnorm = client.delete("/api/vault/note", params={"path": "/Inbox/Transient_Unnormalized"})
+        assert del_unnorm.status_code == 200
+        assert del_unnorm.json()["path"] == "Inbox/Transient_Unnormalized.md"
+        assert client.get("/api/rag/search", params={"q": "UniqueRagToken9988"}).json()["hits"] == []
+
         appended = client.post(
             "/api/vault/note/append",
             json={"path": "Inbox/Thought.md", "content": "Key insight linked to [[NoteA]].", "heading": "Takeaway"},

@@ -67,6 +67,7 @@ export function GraphView({
   const lastPointerPosRef = useRef({ x: 0, y: 0 });
   const pointerMovedRef = useRef(false);
   const hoveredNodeRef = useRef<SimNode | null>(null);
+  const scheduleRenderRef = useRef<() => void>(() => {});
 
   const activeNoteRef = useRef(activeNotePath);
   const scopeSetRef = useRef(new Set(scopePaths));
@@ -97,6 +98,7 @@ export function GraphView({
       zoom: 1,
     };
     setZoomPct(100);
+    scheduleRenderRef.current();
   }, []);
 
   const zoomBy = useCallback((factor: number) => {
@@ -109,6 +111,7 @@ export function GraphView({
     cam.panY = cy - (cy - cam.panY) * ratio;
     cam.zoom = nextZoom;
     setZoomPct(Math.round(nextZoom * 100));
+    scheduleRenderRef.current();
   }, []);
 
   // Sync graphData into simulation nodes/edges while preserving existing node coordinates
@@ -155,7 +158,12 @@ export function GraphView({
     nodeMapRef.current = nextMap;
     simEdgesRef.current = graphData.edges;
     alphaRef.current = 1;
+    scheduleRenderRef.current();
   }, [graphData]);
+
+  useEffect(() => {
+    scheduleRenderRef.current();
+  }, [activeNotePath, scopePaths, citedPaths, includeSemantic]);
 
   // ResizeObserver for crisp high-DPI canvas
   useEffect(() => {
@@ -184,6 +192,7 @@ export function GraphView({
         cameraRef.current.panY += dy;
       }
       sizeRef.current = { width: w, height: h };
+      scheduleRenderRef.current();
     };
 
     updateSize();
@@ -192,11 +201,12 @@ export function GraphView({
     return () => ro.disconnect();
   }, []);
 
-  // Physics + Render Loop
+  // Physics + On-Demand Render Loop (stops scheduling when settled and idle)
   useEffect(() => {
     let rafId = 0;
 
     const tick = () => {
+      rafId = 0;
       const nodes = simNodesRef.current;
       const edges = simEdgesRef.current;
       const nodeMap = nodeMapRef.current;
@@ -292,7 +302,8 @@ export function GraphView({
             }
 
             if (!dragNodeRef.current) {
-              alphaRef.current = Math.max(0.008, alpha * 0.992);
+              const nextAlpha = alpha * 0.992;
+              alphaRef.current = nextAlpha <= 0.008 ? 0 : nextAlpha;
             }
           }
 
@@ -477,11 +488,23 @@ export function GraphView({
         }
       }
 
-      rafId = window.requestAnimationFrame(tick);
+      if (alphaRef.current > 0.008 || dragNodeRef.current || isPanningRef.current) {
+        rafId = window.requestAnimationFrame(tick);
+      }
     };
 
-    rafId = window.requestAnimationFrame(tick);
-    return () => window.cancelAnimationFrame(rafId);
+    const scheduleRender = () => {
+      if (!rafId) {
+        rafId = window.requestAnimationFrame(tick);
+      }
+    };
+    scheduleRenderRef.current = scheduleRender;
+    scheduleRender();
+
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      scheduleRenderRef.current = () => {};
+    };
   }, []);
 
   const screenToWorld = (sx: number, sy: number) => {
@@ -548,18 +571,24 @@ export function GraphView({
       dragNodeRef.current.vy = 0;
       alphaRef.current = Math.max(alphaRef.current, 0.25);
       setHovered({ node: dragNodeRef.current, screenX: sx, screenY: sy });
+      scheduleRenderRef.current();
     } else if (isPanningRef.current) {
       const dx = sx - lastPointerPosRef.current.x;
       const dy = sy - lastPointerPosRef.current.y;
       cameraRef.current.panX += dx;
       cameraRef.current.panY += dy;
+      scheduleRenderRef.current();
     } else {
       const hit = findNodeAt(sx, sy);
+      const prevHit = hoveredNodeRef.current;
       hoveredNodeRef.current = hit;
       if (hit) {
         setHovered({ node: hit, screenX: sx, screenY: sy });
-      } else {
+      } else if (prevHit) {
         setHovered(null);
+      }
+      if (prevHit !== hit) {
+        scheduleRenderRef.current();
       }
     }
 
@@ -580,6 +609,7 @@ export function GraphView({
       }
     }
     isPanningRef.current = false;
+    scheduleRenderRef.current();
   };
 
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
@@ -598,6 +628,7 @@ export function GraphView({
     cam.panY = sy - (sy - cam.panY) * ratio;
     cam.zoom = nextZoom;
     setZoomPct(Math.round(nextZoom * 100));
+    scheduleRenderRef.current();
   };
 
   const nodeCount = graphData?.nodes.length ?? 0;
@@ -611,8 +642,11 @@ export function GraphView({
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerLeave={() => {
-          hoveredNodeRef.current = null;
-          setHovered(null);
+          if (hoveredNodeRef.current) {
+            hoveredNodeRef.current = null;
+            setHovered(null);
+            scheduleRenderRef.current();
+          }
         }}
         onWheel={handleWheel}
         onDoubleClick={resetView}
@@ -625,68 +659,70 @@ export function GraphView({
         }`}
       />
 
-      {/* Top-Left Stats & Controls */}
-      <div className="absolute top-3 left-3 flex flex-wrap items-center gap-2">
-        <div className="px-2.5 py-1 rounded-lg bg-[#0f1420]/90 border border-slate-800 text-[11px] text-slate-300 backdrop-blur">
-          Узлов: <strong className="text-slate-100">{nodeCount}</strong> · Связей:{' '}
-          <strong className="text-slate-100">{edgeCount}</strong>
+      {/* Responsive Top Overlay Controls (no overlap at 1024px) */}
+      <div className="absolute top-3 left-3 right-3 flex flex-wrap items-center justify-between gap-2 pointer-events-none">
+        <div className="flex flex-wrap items-center gap-2 pointer-events-auto">
+          <div className="px-2.5 py-1 rounded-lg bg-[#0f1420]/90 border border-slate-800 text-[11px] text-slate-300 backdrop-blur">
+            Узлов: <strong className="text-slate-100">{nodeCount}</strong> · Связей:{' '}
+            <strong className="text-slate-100">{edgeCount}</strong>
+          </div>
+
+          <button
+            type="button"
+            onClick={onToggleSemantic}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] backdrop-blur transition cursor-pointer ${
+              includeSemantic
+                ? 'bg-indigo-500/20 border-indigo-400/45 text-indigo-200'
+                : 'bg-[#0f1420]/90 border-slate-800 text-slate-400 hover:text-slate-200'
+            }`}
+            title="Показать/скрыть семантические мосты из локальных RAG-эмбеддингов"
+          >
+            <Sparkles className="w-3 h-3" />
+            <span>Семантические мосты</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onRefresh}
+            disabled={loading}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#0f1420]/90 hover:bg-slate-800 border border-slate-800 text-[11px] text-slate-300 backdrop-blur cursor-pointer disabled:opacity-50"
+            title="Обновить граф"
+          >
+            <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin text-cyan-400' : ''}`} />
+            <span>Обновить</span>
+          </button>
         </div>
 
-        <button
-          type="button"
-          onClick={onToggleSemantic}
-          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] backdrop-blur transition cursor-pointer ${
-            includeSemantic
-              ? 'bg-indigo-500/20 border-indigo-400/45 text-indigo-200'
-              : 'bg-[#0f1420]/90 border-slate-800 text-slate-400 hover:text-slate-200'
-          }`}
-          title="Показать/скрыть семантические мосты из локальных RAG-эмбеддингов"
-        >
-          <Sparkles className="w-3 h-3" />
-          <span>Семантические мосты</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={onRefresh}
-          disabled={loading}
-          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#0f1420]/90 hover:bg-slate-800 border border-slate-800 text-[11px] text-slate-300 backdrop-blur cursor-pointer disabled:opacity-50"
-          title="Обновить граф"
-        >
-          <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin text-cyan-400' : ''}`} />
-          <span>Обновить</span>
-        </button>
-      </div>
-
-      {/* Top-Right Zoom Controls */}
-      <div className="absolute top-3 right-3 flex items-center gap-1 bg-[#0f1420]/90 border border-slate-800 rounded-lg p-1 backdrop-blur">
-        <button
-          type="button"
-          onClick={() => zoomBy(1.18)}
-          className="p-1 rounded hover:bg-slate-800 text-slate-300 cursor-pointer"
-          title="Приблизить"
-        >
-          <ZoomIn className="w-3.5 h-3.5" />
-        </button>
-        <span className="text-[10px] font-mono text-slate-400 px-1 min-w-[36px] text-center">
-          {zoomPct}%
-        </span>
-        <button
-          type="button"
-          onClick={() => zoomBy(0.85)}
-          className="p-1 rounded hover:bg-slate-800 text-slate-300 cursor-pointer"
-          title="Отдалить"
-        >
-          <ZoomOut className="w-3.5 h-3.5" />
-        </button>
-        <button
-          type="button"
-          onClick={resetView}
-          className="p-1 rounded hover:bg-slate-800 text-slate-300 cursor-pointer border-l border-slate-800 ml-0.5 pl-1.5"
-          title="Сбросить вид"
-        >
-          <LocateFixed className="w-3.5 h-3.5" />
-        </button>
+        {/* Zoom Controls */}
+        <div className="flex items-center gap-1 bg-[#0f1420]/90 border border-slate-800 rounded-lg p-1 backdrop-blur pointer-events-auto ml-auto">
+          <button
+            type="button"
+            onClick={() => zoomBy(1.18)}
+            className="p-1 rounded hover:bg-slate-800 text-slate-300 cursor-pointer"
+            title="Приблизить"
+          >
+            <ZoomIn className="w-3.5 h-3.5" />
+          </button>
+          <span className="text-[10px] font-mono text-slate-400 px-1 min-w-[36px] text-center">
+            {zoomPct}%
+          </span>
+          <button
+            type="button"
+            onClick={() => zoomBy(0.85)}
+            className="p-1 rounded hover:bg-slate-800 text-slate-300 cursor-pointer"
+            title="Отдалить"
+          >
+            <ZoomOut className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={resetView}
+            className="p-1 rounded hover:bg-slate-800 text-slate-300 cursor-pointer border-l border-slate-800 ml-0.5 pl-1.5"
+            title="Сбросить вид"
+          >
+            <LocateFixed className="w-3.5 h-3.5" />
+          </button>
+        </div>
       </div>
 
       {/* Bottom-Left Legend */}

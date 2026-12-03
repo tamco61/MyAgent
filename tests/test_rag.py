@@ -165,7 +165,7 @@ def test_rag_hashtag_search_and_combined_filtering(tmp_path: Path) -> None:
     )
     vault.write_note(
         "Finance/Fiat.md",
-        "---\ntags: [финансы]\n---\n\n# Фиат\n\nИнфляция и долговая нагрузка.",
+        "---\ntags: [финансы, финансовая репрессия]\n---\n\n# Фиат\n\nИнфляция и долговая нагрузка.",
     )
     vault.write_note(
         "Tech/Sensors.md",
@@ -182,6 +182,11 @@ def test_rag_hashtag_search_and_combined_filtering(tmp_path: Path) -> None:
 
     by_prefix = rag.search("#финанс", top_k=5)
     assert {h["note_path"] for h in by_prefix} == {"Finance/Gold.md", "Finance/Fiat.md"}
+
+    # Multi-word tag search with quotes
+    by_spaced_tag = rag.search('#"финансовая репрессия"', top_k=5)
+    assert [h["note_path"] for h in by_spaced_tag] == ["Finance/Fiat.md"]
+    assert by_spaced_tag[0]["tag_match"] is True
 
     # Inline body hashtag
     by_inline = rag.search("#робототехника", top_k=5)

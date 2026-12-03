@@ -132,7 +132,19 @@ def write_or_update_note(
 ) -> str:
     """Create or update a Markdown note in the vault and immediately re-index it in RAG."""
     try:
-        if mode == "overwrite":
+        note_name = Path(note_path.strip().replace("\\", "/")).name.lower()
+        if note_name.startswith("_context"):
+            return json.dumps(
+                {"error": "Для изменения правил блокнота используй инструмент update_notebook_context_rule."},
+                ensure_ascii=False,
+            )
+        mode_norm = mode.strip().lower()
+        if mode_norm not in ("append", "overwrite", "replace"):
+            return json.dumps(
+                {"error": f"Unsupported mode: {mode!r}. Use 'append' or 'overwrite'."},
+                ensure_ascii=False,
+            )
+        if mode_norm in ("overwrite", "replace"):
             note = _VAULT.write_note(note_path, content)
         else:
             note = _VAULT.append_to_note(
@@ -247,10 +259,12 @@ def delete_note(
     except (FileNotFoundError, ValueError) as exc:
         return json.dumps({"error": str(exc)}, ensure_ascii=False)
 
-    current_user_msg_id = _RAG.get_latest_user_message_id()
+    latest_user = _RAG.get_latest_user_message()
+    current_user_msg_id = int(latest_user["id"])
+    current_session_id = str(latest_user["session_id"] or "")
 
     if not confirm:
-        _RAG.set_pending_delete(note["path"], current_user_msg_id)
+        _RAG.set_pending_delete(note["path"], current_user_msg_id, current_session_id)
         return json.dumps(
             {
                 "status": "confirmation_required",
@@ -267,9 +281,9 @@ def delete_note(
             indent=2,
         )
 
-    pending_id = _RAG.get_pending_delete(note["path"])
-    if pending_id is None:
-        _RAG.set_pending_delete(note["path"], current_user_msg_id)
+    pending_info = _RAG.get_pending_delete_info(note["path"])
+    if pending_info is None:
+        _RAG.set_pending_delete(note["path"], current_user_msg_id, current_session_id)
         return json.dumps(
             {
                 "status": "blocked_no_preview",
@@ -286,6 +300,26 @@ def delete_note(
             indent=2,
         )
 
+    pending_id = int(pending_info["msg_id"])
+    pending_session = str(pending_info.get("session_id") or "")
+    if pending_session and current_session_id and pending_session != current_session_id:
+        _RAG.set_pending_delete(note["path"], current_user_msg_id, current_session_id)
+        return json.dumps(
+            {
+                "status": "blocked_no_preview",
+                "path": note["path"],
+                "title": note["title"],
+                "word_count": note["word_count"],
+                "backlinks_count": len(note["backlinks"]),
+                "error": (
+                    "Deletion blocked: pending confirmation belonged to a different chat session. "
+                    "Preview again and wait for confirmation in this chat."
+                ),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+
     if current_user_msg_id <= pending_id:
         return json.dumps(
             {
@@ -294,6 +328,24 @@ def delete_note(
                 "error": (
                     "Deletion blocked: cannot confirm in the same turn. Stop calling tools, "
                     "ask the user to confirm, and wait for their NEXT message."
+                ),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+
+    if current_session_id and _RAG.count_user_messages_after(current_session_id, pending_id) > 1:
+        _RAG.set_pending_delete(note["path"], current_user_msg_id, current_session_id)
+        return json.dumps(
+            {
+                "status": "blocked_no_preview",
+                "path": note["path"],
+                "title": note["title"],
+                "word_count": note["word_count"],
+                "backlinks_count": len(note["backlinks"]),
+                "error": (
+                    "Deletion blocked: confirmation expired after subsequent turns. "
+                    "Ask the user to confirm again before deleting."
                 ),
             },
             ensure_ascii=False,
@@ -377,10 +429,12 @@ def delete_notebook(
         return json.dumps({"error": str(exc)}, ensure_ascii=False)
 
     pending_key = f"notebook:{info['path']}"
-    current_user_msg_id = _RAG.get_latest_user_message_id()
+    latest_user = _RAG.get_latest_user_message()
+    current_user_msg_id = int(latest_user["id"])
+    current_session_id = str(latest_user["session_id"] or "")
 
     if not confirm:
-        _RAG.set_pending_delete(pending_key, current_user_msg_id)
+        _RAG.set_pending_delete(pending_key, current_user_msg_id, current_session_id)
         return json.dumps(
             {
                 "status": "confirmation_required",
@@ -397,9 +451,9 @@ def delete_notebook(
             indent=2,
         )
 
-    pending_id = _RAG.get_pending_delete(pending_key)
-    if pending_id is None:
-        _RAG.set_pending_delete(pending_key, current_user_msg_id)
+    pending_info = _RAG.get_pending_delete_info(pending_key)
+    if pending_info is None:
+        _RAG.set_pending_delete(pending_key, current_user_msg_id, current_session_id)
         return json.dumps(
             {
                 "status": "blocked_no_preview",
@@ -416,6 +470,26 @@ def delete_notebook(
             indent=2,
         )
 
+    pending_id = int(pending_info["msg_id"])
+    pending_session = str(pending_info.get("session_id") or "")
+    if pending_session and current_session_id and pending_session != current_session_id:
+        _RAG.set_pending_delete(pending_key, current_user_msg_id, current_session_id)
+        return json.dumps(
+            {
+                "status": "blocked_no_preview",
+                "path": info["path"],
+                "notes_count": info["notes_count"],
+                "notes_preview": info["notes"][:15],
+                "has_context": info["has_context"],
+                "error": (
+                    "Deletion blocked: pending confirmation belonged to a different chat session. "
+                    "Preview again and wait for confirmation in this chat."
+                ),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+
     if current_user_msg_id <= pending_id:
         return json.dumps(
             {
@@ -424,6 +498,24 @@ def delete_notebook(
                 "error": (
                     "Deletion blocked: cannot confirm in the same turn. Stop calling tools, "
                     "ask the user to confirm, and wait for their NEXT message."
+                ),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+
+    if current_session_id and _RAG.count_user_messages_after(current_session_id, pending_id) > 1:
+        _RAG.set_pending_delete(pending_key, current_user_msg_id, current_session_id)
+        return json.dumps(
+            {
+                "status": "blocked_no_preview",
+                "path": info["path"],
+                "notes_count": info["notes_count"],
+                "notes_preview": info["notes"][:15],
+                "has_context": info["has_context"],
+                "error": (
+                    "Deletion blocked: confirmation expired after subsequent turns. "
+                    "Ask the user to confirm again before deleting."
                 ),
             },
             ensure_ascii=False,
@@ -524,6 +616,73 @@ def get_skill_instructions(
         ensure_ascii=False,
         indent=2,
     )
+
+
+@mcp.tool()
+def save_role(
+    name: Annotated[str, "Название роли на языке пользователя, например 'Строгий научный рецензент'"],
+    instructions: Annotated[str, "Подробные markdown-инструкции (системный промпт роли): методика анализа, критерии, стиль ответа"],
+    description: Annotated[str, "Краткое описание (1–2 предложения) для списка ролей в интерфейсе"] = "",
+    icon: Annotated[str, "Иконка: sparkles, brain, book-open, code, cpu, trending-up, globe, git-branch, compass, scale, pen-tool или microscope"] = "sparkles",
+    folders: Annotated[list[str] | None, "Необязательный список папок/блокнотов (в нижнем регистре), где роль включается автоматически"] = None,
+    keywords: Annotated[list[str] | None, "Необязательный список ключевых слов для автоподбора"] = None,
+    role_id: Annotated[str, "ID существующей роли для обновления (или оставь пустым при создании новой)"] = "",
+) -> str:
+    """Create a new custom agent role (skills/*.md) or update an existing role by role_id."""
+    clean_id = role_id.strip()
+    existing_sk = _SKILLS.get_skill(clean_id) if clean_id else None
+    if existing_sk and existing_sk.is_fallback:
+        return json.dumps(
+            {
+                "error": (
+                    "Базовую роль нельзя изменять через инструмент агента. "
+                    "Отредактируйте её вручную в настройках ролей."
+                )
+            },
+            ensure_ascii=False,
+        )
+    exists = existing_sk is not None
+    try:
+        sk = _SKILLS.save_skill(
+            name=name,
+            instructions=instructions,
+            description=description,
+            icon=icon,
+            folders=folders or [],
+            keywords=keywords or [],
+            skill_id=clean_id or None,
+            must_exist=exists,
+        )
+        return json.dumps(
+            {
+                "status": "role_updated" if exists else "role_created",
+                "id": sk.id,
+                "name": sk.name,
+                "icon": sk.icon,
+                "description": sk.description,
+                "folders": sk.folders,
+                "keywords": sk.keywords,
+                "path": sk.path,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        return json.dumps({"error": str(exc)}, ensure_ascii=False)
+
+
+@mcp.tool()
+def delete_role(
+    role_id: Annotated[str, "ID кастомной роли для удаления"],
+) -> str:
+    """Delete a custom agent role file from skills/ (fallback roles cannot be deleted)."""
+    try:
+        deleted = _SKILLS.delete_skill(role_id)
+    except ValueError as exc:
+        return json.dumps({"error": str(exc)}, ensure_ascii=False)
+    if not deleted:
+        return json.dumps({"error": f"Роль не найдена: {role_id}"}, ensure_ascii=False)
+    return json.dumps({"status": "role_deleted", "id": role_id}, ensure_ascii=False, indent=2)
 
 
 if __name__ == "__main__":

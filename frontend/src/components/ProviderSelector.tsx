@@ -28,6 +28,7 @@ export function ProviderSelector({ provider, onUpdateProvider }: ProviderSelecto
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [loadingModels, setLoadingModels] = useState(false);
+  const fetchModelsReqRef = useRef(0);
   const [availableModels, setAvailableModels] = useState<string[]>([]);
   const popoverRef = useRef<HTMLDivElement>(null);
 
@@ -96,24 +97,30 @@ export function ProviderSelector({ provider, onUpdateProvider }: ProviderSelecto
   };
 
   const handleFetchModels = async () => {
+    const reqId = ++fetchModelsReqRef.current;
+    const requestedProvider = draftProvider;
     setLoadingModels(true);
     setSaveError(null);
     try {
       const res = await listProviderModels({
-        provider: draftProvider,
+        provider: requestedProvider,
         model: draftModel.trim() || null,
         api_key: draftApiKey.trim() || null,
         base_url: draftBaseUrl.trim() || null,
         folder_id: draftFolderId.trim() || null,
       });
+      if (fetchModelsReqRef.current !== reqId) return;
       setAvailableModels(res.models);
       if (res.models.length === 0) {
         setSaveError('Список моделей пуст или эндпоинт не возвращает модели.');
       }
     } catch (err) {
+      if (fetchModelsReqRef.current !== reqId) return;
       setSaveError(err instanceof Error ? err.message : 'Не удалось загрузить модели');
     } finally {
-      setLoadingModels(false);
+      if (fetchModelsReqRef.current === reqId) {
+        setLoadingModels(false);
+      }
     }
   };
 
@@ -337,10 +344,9 @@ export function ProviderSelector({ provider, onUpdateProvider }: ProviderSelecto
             {/* Temporary Session API Key */}
             {draftProvider !== 'ollama' && (
               <div>
-                <div className="flex items-center justify-between mb-1">
-                  <label className="text-[11px] font-medium text-slate-400">
-                    Временный Session API Key{' '}
-                    <span className="text-slate-500">(необяз., иначе из .env)</span>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="text-[11px] font-medium text-slate-400 truncate">
+                    API Key <span className="text-slate-500">(необяз., иначе из .env)</span>
                   </label>
                   {provider?.provider === draftProvider && provider.masked_key && (
                     <button
@@ -349,7 +355,7 @@ export function ProviderSelector({ provider, onUpdateProvider }: ProviderSelecto
                         setClearSessionKey((v) => !v);
                         setDraftApiKey('');
                       }}
-                      className="text-[10px] text-slate-400 hover:text-amber-300 underline cursor-pointer"
+                      className="text-[10px] text-slate-400 hover:text-amber-300 underline cursor-pointer whitespace-nowrap shrink-0"
                     >
                       {clearSessionKey ? 'Отменить сброс' : `Ключ: ${provider.masked_key}`}
                     </button>
@@ -365,12 +371,12 @@ export function ProviderSelector({ provider, onUpdateProvider }: ProviderSelecto
                     }}
                     placeholder={
                       clearSessionKey
-                        ? 'Сессионный ключ будет сброшен (возврат к .env)'
+                        ? 'Ключ сессии будет сброшен (возврат к .env)'
                         : provider?.provider === draftProvider && provider.masked_key
-                          ? `Активен (${provider.masked_key}) — введите новый для замены`
-                          : 'Оставьте пустым для использования .env'
+                          ? 'Новый ключ для замены...'
+                          : 'Оставьте пустым для .env'
                     }
-                    className="w-full pl-2.5 pr-8 py-1.5 rounded-lg bg-[#0b0e14] border border-slate-700/80 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500 font-mono"
+                    className="w-full pl-2.5 pr-9 py-1.5 rounded-lg bg-[#0b0e14] border border-slate-700/80 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500 font-mono"
                   />
                   <button
                     type="button"

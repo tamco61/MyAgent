@@ -2,9 +2,12 @@
 
 import json
 
+import pytest
+
 from backend.agent_runner import (
     _build_system_instructions,
     _extract_citations_from_tool_output,
+    _fetch_webpage_impl,
     _format_history_prompt,
 )
 from backend.config import RuntimeProviderOverride, Settings, normalize_compat_messages
@@ -100,3 +103,26 @@ def test_create_openai_client_uses_extended_read_timeout() -> None:
     client, _ = s.create_openai_client()
     assert client.timeout == 240.0
     assert client.max_retries == 2
+
+
+def test_extract_citations_ignores_non_note_and_error_tools() -> None:
+    role_out = json.dumps({"status": "role_created", "id": "critic", "path": "critic.md"})
+    assert _extract_citations_from_tool_output(role_out, tool_name="save_role") == []
+
+    nb_out = json.dumps({"status": "notebook_ready", "path": "Research"})
+    assert _extract_citations_from_tool_output(nb_out, tool_name="create_notebook") == []
+
+    blocked_out = json.dumps({"status": "confirmation_required", "path": "Inbox/Secret.md"})
+    assert _extract_citations_from_tool_output(blocked_out, tool_name="write_or_update_note") == []
+
+
+@pytest.mark.asyncio
+async def test_fetch_webpage_blocks_ssrf_loopback_and_private_ips() -> None:
+    res_loopback = json.loads(await _fetch_webpage_impl("http://127.0.0.1:8000/api/health"))
+    assert "error" in res_loopback
+
+    res_localhost = json.loads(await _fetch_webpage_impl("http://localhost:8000/api/health"))
+    assert "error" in res_localhost
+
+    res_meta = json.loads(await _fetch_webpage_impl("http://169.254.169.254/latest/meta-data/"))
+    assert "error" in res_meta
