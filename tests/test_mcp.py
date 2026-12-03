@@ -1,0 +1,155 @@
+"""Tests for standalone MCP server over MCPServerStdio."""
+
+import json
+import os
+import sys
+from pathlib import Path
+
+import pytest
+from agents.mcp import MCPServerStdio
+
+from backend.config import ROOT_DIR
+from backend.rag import LocalEmbedder, RagEngine
+
+
+@pytest.mark.asyncio
+async def test_vault_mcp_stdio_roundtrip(tmp_path: Path, skills_dir: Path) -> None:
+    vault_dir = tmp_path / "vault"
+    data_dir = tmp_path / "data"
+    vault_dir.mkdir(parents=True)
+    (vault_dir / "Economics").mkdir()
+    (vault_dir / "Economics" / "Supply.md").write_text(
+        "# Supply Chains\n\nRare earth refining drives [[Robotics]] cost.\n",
+        encoding="utf-8",
+    )
+
+    rag = RagEngine(data_dir / "brain.db", LocalEmbedder(provider="hash"))
+    sess = rag.create_session(title="MCP Delete Flow")
+    rag.append_message(sess["id"], "user", "Удали Inbox/Saved_Insight.md")
+
+    env = dict(os.environ)
+    env["VAULT_DIR"] = str(vault_dir)
+    env["SKILLS_DIR"] = str(skills_dir)
+    env["DATA_DIR"] = str(data_dir)
+    env["EMBEDDING_PROVIDER"] = "hash"
+
+    async with MCPServerStdio(
+        name="test-vault-mcp",
+        params={
+            "command": sys.executable,
+            "args": ["-m", "backend.mcp_server"],
+            "cwd": str(ROOT_DIR),
+            "env": env,
+        },
+        client_session_timeout_seconds=20.0,
+    ) as server:
+        tools = await server.list_tools()
+        tool_names = {t.name for t in tools}
+        assert {"list_notes", "search_vault", "read_note", "write_or_update_note", "get_skill_instructions"} <= tool_names
+
+        res = await server.call_tool("search_vault", {"query": "rare earth refining", "top_k": 3})
+        raw_text = "".join(getattr(c, "text", "") for c in res.content)
+        payload = json.loads(raw_text)
+        assert payload["hits"]
+        assert payload["hits"][0]["note_path"] == "Economics/Supply.md"
+
+        write_res = await server.call_tool(
+            "write_or_update_note",
+            {
+                "note_path": "Inbox/Saved_Insight.md",
+                "content": "Linked to [[Supply]].",
+                "mode": "append",
+                "heading": "Summary",
+            },
+        )
+        write_payload = json.loads("".join(getattr(c, "text", "") for c in write_res.content))
+        assert write_payload["status"] == "saved_and_indexed"
+        assert (vault_dir / "Inbox" / "Saved_Insight.md").is_file()
+
+        # Verify next-turn confirmation gate for delete_note + restore_note
+        assert {"delete_note", "restore_note", "save_chat_message_to_note"} <= tool_names
+
+        preview_res = await server.call_tool(
+            "delete_note",
+            {"note_path": "Inbox/Saved_Insight.md", "confirm": False},
+        )
+        preview_payload = json.loads("".join(getattr(c, "text", "") for c in preview_res.content))
+        assert preview_payload["status"] == "confirmation_required"
+        assert (vault_dir / "Inbox" / "Saved_Insight.md").is_file()
+
+        # Same-turn confirm=True must be blocked until a newer user message exists
+        blocked_res = await server.call_tool(
+            "delete_note",
+            {"note_path": "Inbox/Saved_Insight.md", "confirm": True},
+        )
+        blocked_payload = json.loads("".join(getattr(c, "text", "") for c in blocked_res.content))
+        assert blocked_payload["status"] == "blocked_same_turn"
+        assert (vault_dir / "Inbox" / "Saved_Insight.md").is_file()
+
+        # Simulate user's confirmation message on the next turn
+        rag.append_message(sess["id"], "user", "Да, подтверждаю удаление")
+
+        del_res = await server.call_tool(
+            "delete_note",
+            {"note_path": "Inbox/Saved_Insight.md", "confirm": True},
+        )
+        del_payload = json.loads("".join(getattr(c, "text", "") for c in del_res.content))
+        assert del_payload["status"] == "moved_to_trash"
+        assert del_payload["recoverable"] is True
+        assert not (vault_dir / "Inbox" / "Saved_Insight.md").exists()
+        assert (vault_dir / del_payload["trash_path"]).is_file()
+
+        rest_res = await server.call_tool(
+            "restore_note",
+            {"trash_path": del_payload["trash_path"]},
+        )
+        rest_payload = json.loads("".join(getattr(c, "text", "") for c in rest_res.content))
+        assert rest_payload["status"] == "restored_and_indexed"
+        assert (vault_dir / "Inbox" / "Saved_Insight.md").is_file()
+
+
+@pytest.mark.asyncio
+async def test_mcp_save_chat_message_to_note_verbatim(tmp_path: Path, skills_dir: Path) -> None:
+    vault_dir = tmp_path / "vault"
+    data_dir = tmp_path / "data"
+    vault_dir.mkdir(parents=True)
+
+    rag = RagEngine(data_dir / "brain.db", LocalEmbedder(provider="hash"))
+    sess = rag.create_session(title="Report")
+    long_report = ("# История денег\n\n" + ("Детальный исторический анализ денежного обращения. " * 220)).strip()
+    assert len(long_report) > 10000
+    saved_msg = rag.append_message(sess["id"], "assistant", long_report)
+
+    env = dict(os.environ)
+    env["VAULT_DIR"] = str(vault_dir)
+    env["SKILLS_DIR"] = str(skills_dir)
+    env["DATA_DIR"] = str(data_dir)
+    env["EMBEDDING_PROVIDER"] = "hash"
+
+    async with MCPServerStdio(
+        name="test-vault-mcp-save",
+        params={
+            "command": sys.executable,
+            "args": ["-m", "backend.mcp_server"],
+            "cwd": str(ROOT_DIR),
+            "env": env,
+        },
+        client_session_timeout_seconds=20.0,
+    ) as server:
+        res = await server.call_tool(
+            "save_chat_message_to_note",
+            {
+                "note_path": "Economics/History_of_Money.md",
+                "session_id": sess["id"],
+                "message_id": saved_msg["id"],
+                "mode": "overwrite",
+                "tags": ["economics", "money"],
+            },
+        )
+        payload = json.loads("".join(getattr(c, "text", "") for c in res.content))
+        assert payload["status"] == "saved_and_indexed"
+        assert payload["source_message_id"] == saved_msg["id"]
+
+        written = (vault_dir / "Economics" / "History_of_Money.md").read_text(encoding="utf-8")
+        assert long_report in written
+        assert "tags:" in written

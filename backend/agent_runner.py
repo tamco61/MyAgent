@@ -1,0 +1,575 @@
+"""OpenAI Agents SDK ReAct runner connected to Vault MCP Server and Dynamic Skills."""
+
+from __future__ import annotations
+
+import asyncio
+import html
+import json
+import os
+import re
+import sys
+import xml.etree.ElementTree as ET
+from collections.abc import AsyncIterator
+from typing import Any
+from urllib.parse import quote
+
+import httpx
+from agents import Agent, OpenAIChatCompletionsModel, Runner, function_tool, set_tracing_disabled
+from agents.mcp import MCPServerStdio
+from openai.types.responses import ResponseTextDeltaEvent
+
+from backend.config import Settings
+from backend.rag import LocalEmbedder, RagEngine
+from backend.skills import SkillRegistry
+from backend.vault import VaultManager
+
+set_tracing_disabled(True)
+
+TAG_STRIP_RE = re.compile(r"<[^>]+>")
+WHITESPACE_RE = re.compile(r"\s+")
+CYRILLIC_RE = re.compile(r"[А-Яа-яЁё]")
+
+
+async def _search_wikipedia(client: httpx.AsyncClient, lang: str, query: str, limit: int = 3) -> list[dict[str, str]]:
+    resp = await client.get(
+        f"https://{lang}.wikipedia.org/w/api.php",
+        params={"action": "query", "list": "search", "srsearch": query, "format": "json", "srlimit": limit},
+    )
+    if resp.status_code != 200:
+        return []
+    hits = resp.json().get("query", {}).get("search", [])
+    out: list[dict[str, str]] = []
+    for h in hits:
+        title = str(h.get("title") or "").strip()
+        if not title:
+            continue
+        snip = html.unescape(TAG_STRIP_RE.sub("", str(h.get("snippet") or ""))).strip()
+        url = f"https://{lang}.wikipedia.org/wiki/{quote(title.replace(' ', '_'))}"
+        out.append({"source": f"wikipedia:{lang}", "title": title, "url": url, "snippet": snip})
+    return out
+
+
+async def _search_arxiv(client: httpx.AsyncClient, query: str, limit: int = 3) -> list[dict[str, str]]:
+    resp = await client.get(
+        "https://export.arxiv.org/api/query",
+        params={"search_query": f"all:{query}", "max_results": limit},
+    )
+    if resp.status_code != 200:
+        return []
+    ns = {"atom": "http://www.w3.org/2005/Atom"}
+    root = ET.fromstring(resp.text)
+    out: list[dict[str, str]] = []
+    for entry in root.findall("atom:entry", ns)[:limit]:
+        title = WHITESPACE_RE.sub(" ", (entry.findtext("atom:title", default="", namespaces=ns) or "")).strip()
+        summary = WHITESPACE_RE.sub(" ", (entry.findtext("atom:summary", default="", namespaces=ns) or "")).strip()
+        link = (entry.findtext("atom:id", default="", namespaces=ns) or "").strip()
+        if title and link:
+            out.append({"source": "arxiv", "title": title, "url": link, "snippet": summary[:320]})
+    return out
+
+
+async def _search_hn(client: httpx.AsyncClient, query: str, limit: int = 3) -> list[dict[str, str]]:
+    resp = await client.get(
+        "https://hn.algolia.com/api/v1/search",
+        params={"query": query, "hitsPerPage": limit},
+    )
+    if resp.status_code != 200:
+        return []
+    out: list[dict[str, str]] = []
+    for hit in resp.json().get("hits", [])[:limit]:
+        title = str(hit.get("title") or "").strip()
+        url = str(hit.get("url") or f"https://news.ycombinator.com/item?id={hit.get('objectID', '')}").strip()
+        if title:
+            pts = hit.get("points") or 0
+            out.append(
+                {
+                    "source": "hackernews",
+                    "title": title,
+                    "url": url,
+                    "snippet": f"Points: {pts} | Author: {hit.get('author', 'unknown')}",
+                }
+            )
+    return out
+
+
+async def _web_search_impl(query: str) -> str:
+    """Query public open knowledge APIs (Wikipedia RU/EN, ArXiv, HN Algolia) concurrently."""
+    headers = {"User-Agent": "SynapseVaultResearch/1.0 (https://github.com/local)"}
+    has_cyrillic = bool(CYRILLIC_RE.search(query))
+    try:
+        async with httpx.AsyncClient(timeout=10.0, follow_redirects=True, headers=headers) as client:
+            tasks = [_search_wikipedia(client, "ru" if has_cyrillic else "en", query, limit=3)]
+            if not has_cyrillic:
+                tasks.append(_search_arxiv(client, query, limit=3))
+                tasks.append(_search_hn(client, query, limit=3))
+            else:
+                tasks.append(_search_wikipedia(client, "en", query, limit=2))
+            batches = await asyncio.gather(*tasks, return_exceptions=True)
+
+        results: list[dict[str, str]] = []
+        for batch in batches:
+            if isinstance(batch, list):
+                results.extend(batch)
+        return json.dumps({"query": query, "results": results}, ensure_ascii=False, indent=2)
+    except Exception as exc:
+        return json.dumps({"query": query, "error": f"Web search unavailable: {exc}", "results": []}, ensure_ascii=False)
+
+
+async def _fetch_webpage_impl(url: str) -> str:
+    if not url.startswith(("http://", "https://")):
+        return json.dumps({"error": "Only http/https URLs are allowed."}, ensure_ascii=False)
+    headers = {"User-Agent": "SynapseVaultResearch/1.0 (https://github.com/local)"}
+    try:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True, headers=headers) as client:
+            resp = await client.get(url)
+            resp.raise_for_status()
+            raw = resp.text
+            cleaned = re.sub(r"<(script|style|noscript)[^>]*>.*?</\1>", " ", raw, flags=re.DOTALL | re.IGNORECASE)
+            text = html.unescape(TAG_STRIP_RE.sub(" ", cleaned))
+            text = WHITESPACE_RE.sub(" ", text).strip()
+            return json.dumps({"url": str(resp.url), "excerpt": text[:5000]}, ensure_ascii=False, indent=2)
+    except Exception as exc:
+        return json.dumps({"url": url, "error": str(exc)}, ensure_ascii=False)
+
+
+@function_tool
+async def web_search(query: str) -> str:
+    """Search public knowledge sources (Wikipedia, ArXiv papers, HackerNews tech) for facts beyond local notes."""
+    return await _web_search_impl(query)
+
+
+@function_tool
+async def fetch_webpage(url: str) -> str:
+    """Fetch and extract readable plain text from a public URL (first ~5000 chars)."""
+    return await _fetch_webpage_impl(url)
+
+
+class VaultMCPManager:
+    """Manages a persistent MCPServerStdio process for low-latency tool calls."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.server: MCPServerStdio | None = None
+        self._lock = asyncio.Lock()
+
+    def _build_server(self) -> MCPServerStdio:
+        env = dict(os.environ)
+        env["VAULT_DIR"] = str(self.settings.vault_dir)
+        env["SKILLS_DIR"] = str(self.settings.skills_dir)
+        env["DATA_DIR"] = str(self.settings.data_dir)
+        env["EMBEDDING_PROVIDER"] = self.settings.embedding_provider
+        env["EMBEDDING_MODEL"] = self.settings.embedding_model
+        return MCPServerStdio(
+            name="synapse-vault-mcp",
+            params={
+                "command": sys.executable,
+                "args": ["-m", "backend.mcp_server"],
+                "cwd": str(self.settings.root_dir),
+                "env": env,
+            },
+            cache_tools_list=True,
+            client_session_timeout_seconds=30.0,
+        )
+
+    async def start(self) -> None:
+        async with self._lock:
+            if self.server is not None:
+                return
+            srv = self._build_server()
+            await srv.connect()
+            self.server = srv
+
+    async def stop(self) -> None:
+        async with self._lock:
+            if self.server is not None:
+                try:
+                    await self.server.cleanup()
+                finally:
+                    self.server = None
+
+    async def get_server(self) -> MCPServerStdio:
+        if self.server is None or getattr(self.server, "session", None) is None:
+            await self.stop()
+            await self.start()
+        assert self.server is not None
+        return self.server
+
+
+def _unwrap_mcp_output_text(raw_output: Any) -> str:
+    """Unwrap MCP TextContent dict/list wrappers into readable plain/JSON text."""
+    if isinstance(raw_output, dict) and raw_output.get("type") == "text" and isinstance(raw_output.get("text"), str):
+        return raw_output["text"]
+    if isinstance(raw_output, list):
+        parts = [_unwrap_mcp_output_text(item) for item in raw_output]
+        return "\n".join(p for p in parts if p)
+    if isinstance(raw_output, str):
+        stripped = raw_output.strip()
+        if stripped.startswith("{") or stripped.startswith("["):
+            try:
+                inner = json.loads(stripped)
+                if isinstance(inner, dict) and inner.get("type") == "text" and isinstance(inner.get("text"), str):
+                    return inner["text"]
+                if isinstance(inner, list):
+                    return "\n".join(_unwrap_mcp_output_text(x) for x in inner)
+            except Exception:
+                pass
+        return raw_output
+    return json.dumps(raw_output, ensure_ascii=False, default=str)
+
+
+def _extract_citations_from_tool_output(raw_output: Any) -> list[str]:
+    """Pull cited note paths from MCP tool outputs (search_vault, read_note, etc.)."""
+    text = _unwrap_mcp_output_text(raw_output)
+    found: list[str] = []
+    try:
+        parsed = json.loads(text)
+    except Exception:
+        parsed = None
+
+    if isinstance(parsed, dict):
+        if isinstance(parsed.get("path"), str):
+            found.append(parsed["path"])
+        for hit in parsed.get("hits", []) if isinstance(parsed.get("hits"), list) else []:
+            if isinstance(hit, dict) and isinstance(hit.get("note_path"), str):
+                # Ignore weak fallback hits on unrelated topics so irrelevant notes aren't shown as citations
+                sem = float(hit.get("semantic_sim") or 0.0)
+                score = float(hit.get("score") or 0.0)
+                if sem >= 0.22 or score >= 0.025 or hit.get("in_scope"):
+                    found.append(hit["note_path"])
+        for n in parsed.get("notes", []) if isinstance(parsed.get("notes"), list) else []:
+            if isinstance(n, dict) and isinstance(n.get("path"), str):
+                found.append(n["path"])
+
+    # Deduplicate preserving order
+    unique: list[str] = []
+    for p in found:
+        if p and p not in unique:
+            unique.append(p)
+    return unique
+
+
+def _format_history_prompt(
+    history: list[dict[str, Any]],
+    current_message: str,
+    limit: int = 16,
+    total_char_budget: int = 36000,
+    per_msg_cap: int = 20000,
+) -> str:
+    """Build clean conversational input, skipping error turns/retries and preserving recent long reports."""
+    if not history:
+        return current_message
+
+    skip_indices: set[int] = set()
+    curr_norm = current_message.strip()
+    for idx, msg in enumerate(history):
+        if (msg.get("meta") or {}).get("error"):
+            skip_indices.add(idx)
+            if idx > 0 and history[idx - 1].get("role") == "user":
+                prev_text = str(history[idx - 1].get("content") or "").strip()
+                has_later_retry = prev_text == curr_norm or any(
+                    m.get("role") == "user" and str(m.get("content") or "").strip() == prev_text
+                    for m in history[idx + 1 :]
+                )
+                if has_later_retry:
+                    skip_indices.add(idx - 1)
+
+    clean_history = [m for idx, m in enumerate(history) if idx not in skip_indices]
+    recent = clean_history[-limit:] if clean_history else []
+    if not recent:
+        return current_message
+
+    formatted_rev: list[str] = []
+    remaining = total_char_budget
+    for msg in reversed(recent):
+        raw_text = str(msg.get("content") or "").strip()
+        cap = min(per_msg_cap, remaining)
+        if cap < 200:
+            break
+        if len(raw_text) > cap:
+            content = raw_text[: cap - 24] + "\n...[сокращено]..."
+        else:
+            content = raw_text
+        remaining -= len(content)
+
+        if msg.get("role") == "user":
+            label = "**Пользователь:**"
+        else:
+            mid = msg.get("id")
+            label = f"**Ассистент (msg_id={mid}):**" if mid else "**Ассистент:**"
+        formatted_rev.append(f"{label} {content}")
+
+    if not formatted_rev:
+        return current_message
+
+    lines = ["### История текущего диалога (для контекста):"]
+    lines.extend(reversed(formatted_rev))
+    lines.append("\n### Текущий запрос пользователя:")
+    lines.append(current_message)
+    return "\n\n".join(lines)
+
+
+def _build_system_instructions(
+    specialization: dict[str, Any],
+    active_note: str | None,
+    scope_paths: list[str],
+    scope_only: bool,
+    enable_web: bool,
+    vault_notes: list[dict[str, Any]] | None = None,
+    session_id: str | None = None,
+) -> str:
+    focus_lines = []
+    if session_id:
+        focus_lines.append(f"- ID текущей сессии чата: `{session_id}`")
+    if active_note:
+        focus_lines.append(f"- Сейчас у пользователя открыта заметка: `{active_note}`")
+    if scope_paths:
+        mode = "ТОЛЬКО по выбранным файлам (scope_only=true)" if scope_only else "с приоритетом на выбранные файлы"
+        joined = ", ".join(f"`{p}`" for p in scope_paths)
+        focus_lines.append(f"- Выбранный контекст блокнотов ({mode}): {joined}")
+    else:
+        focus_lines.append("- Явный фокус в сайдбаре не выбран: можно обращаться ко всему Vault при наличии релевантных заметок.")
+
+    if enable_web:
+        focus_lines.append("- Включён веб-поиск: для проверки дат, статистики и внешних фактов используй `web_search` / `fetch_webpage`.")
+    else:
+        focus_lines.append("- Веб-поиск выключен: опирайся на заметки в Vault (если есть по теме) и свои знания в аналитическом диалоге.")
+
+    scope_hint = ""
+    if scope_paths:
+        scope_hint = f"\nПри вызове `search_vault` передавай `scope_paths={json.dumps(scope_paths, ensure_ascii=False)}` и `scope_only={str(scope_only).lower()}`."
+
+    notes_list = vault_notes or []
+    if notes_list:
+        manifest_items = [
+            f"- `{n['path']}` — {n['title']}"
+            for n in notes_list[:35]
+        ]
+        if len(notes_list) > 35:
+            manifest_items.append(f"- *(и ещё {len(notes_list) - 35} заметок — используй `list_notes` / `search_vault`)*")
+        manifest_block = "\n".join(manifest_items)
+    else:
+        manifest_block = "*(Vault пока пуст)*"
+
+    return f"""Ты — **Synapse**, исследовательско-разговорный агент в локальном пространстве знаний «Obsidian 2.0».
+
+### Твоя задача
+1. Помогать пользователю глубоко разбираться в сложных темах (политика, экономика, история, IT/робототехника и смежные области), связывать идеи между блокнотами и превращать обсуждения в структурированные знания.
+2. Посмотри на оглавление Vault ниже:
+   - Если там **есть заметки по теме вопроса** или пользователь ссылается на свои записи / открытый блокнот — обязательно сначала проверь факты через `search_vault` или `read_note` (не выдумывай содержимое заметок, которые не читал).{scope_hint}
+   - Если тема вопроса **новая и заметок по ней в Vault ещё нет** — не трать шаги на бессмысленный поиск по несвязанным файлам, а сразу веди живую, содержательную беседу в рамках активных навыков (и в конце можешь коротко предложить сохранить разбор в новую заметку).
+3. Если пользователь просит *сохранить уже сгенерированный в этом чате доклад или длинный ответ целиком*, не перепечатывай его вручную — сразу вызови `save_chat_message_to_note(note_path=..., session_id="{session_id or ''}", message_id=...)` (указав нужный `msg_id` из истории или `0` для последнего большого ответа). Для написания нового конспекта или добавления ссылки используй `write_or_update_note` с `[[wikilinks]]`.
+4. Для удаления заметок через `delete_note`: **никогда** не передавай `confirm=True`, пока пользователь явно не подтвердил удаление конкретных путей файлов. Сначала вызови `delete_note(note_path=..., confirm=False)` (или перечисли точные файлы и спроси подтверждение, особенно если файлов несколько). Напоминай, что удалённые заметки перемещаются в `.trash/` и их можно вернуть через `restore_note`.
+5. Если пользователь говорит *«запомни для этого блокнота...»*, используй `update_notebook_context_rule`.
+6. Если тема в ходе диалога резко сменилась на дисциплину вне активных навыков, подгрузи нужный навык через `get_skill_instructions`.
+7. Стиль общения: живой интеллектуальный собеседник на языке пользователя (обычно русский) — с причинно-следственными цепочками, разными точками зрения и 1–2 интересными вопросами/развилками для продолжения диалога, а не сухой пересказ энциклопедии.
+
+### Оглавление заметок в Vault
+{manifest_block}
+
+### Текущий фокус интерфейса
+{chr(10).join(focus_lines)}
+
+{specialization.get("compiled_instructions", "")}
+""".strip()
+
+
+async def stream_agent_turn(
+    *,
+    settings: Settings,
+    vault: VaultManager,
+    rag: RagEngine,
+    skills: SkillRegistry,
+    mcp_manager: VaultMCPManager,
+    session_id: str,
+    user_message: str,
+    active_note: str | None = None,
+    scope_paths: list[str] | None = None,
+    scope_only: bool = False,
+    pinned_skills: list[str] | None = None,
+    enable_web: bool = False,
+) -> AsyncIterator[dict[str, Any]]:
+    """Run one streaming ReAct turn and yield structured SSE events."""
+    clean_scope = [p for p in (scope_paths or []) if p]
+
+    # 1. Resolve dynamic specialization from notebook context + query
+    specialization = skills.resolve_specialization(
+        vault=vault,
+        embedder=rag.embedder,
+        query=user_message,
+        active_note=active_note,
+        scope_paths=clean_scope,
+        pinned_skills=pinned_skills,
+    )
+
+    yield {
+        "type": "specialization",
+        "active_skills": specialization["active_skills"],
+        "notebook_rules": specialization["notebook_rules"],
+        "context_files": specialization["context_files"],
+    }
+
+    # 2. Persist user message before generation
+    history_before = rag.get_session_messages(session_id)
+    rag.append_message(
+        session_id=session_id,
+        role="user",
+        content=user_message,
+        meta={"active_note": active_note, "scope_paths": clean_scope},
+    )
+
+    provider_cfg = settings.resolve_provider()
+    if not provider_cfg["configured"]:
+        hint = provider_cfg["missing_hint"]
+        err_text = (
+            f"Провайдер **{provider_cfg['label']}** сейчас не настроен ({hint}). "
+            f"Открой настройки провайдера в верхней панели или заполни `.env`, чтобы запустить диалог с агентом."
+        )
+        saved = rag.append_message(
+            session_id=session_id,
+            role="assistant",
+            content=err_text,
+            meta={"error": True, "active_skills": specialization["active_skills"]},
+        )
+        yield {"type": "token", "delta": err_text}
+        yield {
+            "type": "done",
+            "message_id": saved["id"],
+            "full_text": err_text,
+            "tool_calls": [],
+            "citations": [],
+            "active_skills": specialization["active_skills"],
+        }
+        return
+
+    client, model_name = settings.create_openai_client()
+    llm_model = OpenAIChatCompletionsModel(model=model_name, openai_client=client)
+
+    vault_notes = vault.list_notes(include_context=False)
+    instructions = _build_system_instructions(
+        specialization=specialization,
+        active_note=active_note,
+        scope_paths=clean_scope,
+        scope_only=scope_only,
+        enable_web=enable_web,
+        vault_notes=vault_notes,
+        session_id=session_id,
+    )
+    prompt_input = _format_history_prompt(history_before, user_message)
+
+    tools = [web_search, fetch_webpage] if enable_web else []
+    tool_calls_log: list[dict[str, Any]] = []
+    tool_index_by_call_id: dict[str, int] = {}
+    cited_paths: list[str] = []
+    full_chunks: list[str] = []
+
+    try:
+        mcp_server = await mcp_manager.get_server()
+        agent = Agent(
+            name="Synapse",
+            instructions=instructions,
+            model=llm_model,
+            tools=tools,
+            mcp_servers=[mcp_server],
+        )
+
+        result = Runner.run_streamed(starting_agent=agent, input=prompt_input, max_turns=12)
+        async for event in result.stream_events():
+            if event.type == "raw_response_event":
+                data = event.data
+                if isinstance(data, ResponseTextDeltaEvent) or getattr(data, "type", None) == "response.output_text.delta":
+                    delta = getattr(data, "delta", "")
+                    if delta:
+                        full_chunks.append(delta)
+                        yield {"type": "token", "delta": delta}
+
+            elif event.type == "run_item_stream_event":
+                item = event.item
+                if item.type == "tool_call_item":
+                    raw = item.raw_item
+                    args_str = raw.get("arguments", "") if isinstance(raw, dict) else getattr(raw, "arguments", "")
+                    name = item.tool_name or "tool"
+                    cid = item.call_id or f"call_{len(tool_calls_log)}"
+                    entry = {
+                        "call_id": cid,
+                        "name": name,
+                        "arguments": str(args_str)[:500],
+                        "output_preview": "",
+                        "status": "running",
+                    }
+                    tool_index_by_call_id[cid] = len(tool_calls_log)
+                    tool_calls_log.append(entry)
+                    yield {"type": "tool_call", **entry}
+
+                elif item.type == "tool_call_output_item":
+                    cid = item.call_id or ""
+                    out_text = _unwrap_mcp_output_text(item.output)
+                    preview = out_text[:600] + ("…" if len(out_text) > 600 else "")
+                    idx = tool_index_by_call_id.get(cid)
+                    if idx is not None:
+                        tool_calls_log[idx]["output_preview"] = preview
+                        tool_calls_log[idx]["status"] = "done"
+                        tool_name = tool_calls_log[idx]["name"]
+                    else:
+                        tool_name = "tool"
+
+                    new_cites = _extract_citations_from_tool_output(item.output)
+                    for cp in new_cites:
+                        if cp not in cited_paths:
+                            cited_paths.append(cp)
+
+                    # Refresh index/UI if the agent modified vault files or context rules via MCP
+                    if tool_name in (
+                        "write_or_update_note",
+                        "update_notebook_context_rule",
+                        "save_chat_message_to_note",
+                        "delete_note",
+                        "restore_note",
+                    ):
+                        yield {"type": "vault_updated"}
+
+                    yield {
+                        "type": "tool_output",
+                        "call_id": cid,
+                        "name": tool_name,
+                        "output_preview": preview,
+                        "citations": new_cites,
+                    }
+
+        full_text = "".join(full_chunks).strip()
+        if not full_text and getattr(result, "final_output", None):
+            full_text = str(result.final_output).strip()
+            if full_text:
+                yield {"type": "token", "delta": full_text}
+
+        saved = rag.append_message(
+            session_id=session_id,
+            role="assistant",
+            content=full_text or "*(Пустой ответ модели)*",
+            meta={
+                "tool_calls": tool_calls_log,
+                "citations": cited_paths,
+                "active_skills": specialization["active_skills"],
+                "provider": provider_cfg["provider"],
+                "model": provider_cfg["model"],
+            },
+        )
+        yield {
+            "type": "done",
+            "message_id": saved["id"],
+            "full_text": saved["content"],
+            "tool_calls": tool_calls_log,
+            "citations": cited_paths,
+            "active_skills": specialization["active_skills"],
+        }
+
+    except Exception as exc:
+        err_msg = f"Ошибка при обращении к модели ({provider_cfg['label']} / `{provider_cfg['model']}`): {exc}"
+        saved = rag.append_message(
+            session_id=session_id,
+            role="assistant",
+            content=err_msg,
+            meta={"error": True, "tool_calls": tool_calls_log, "active_skills": specialization["active_skills"]},
+        )
+        yield {"type": "error", "message": err_msg, "message_id": saved["id"]}
+    finally:
+        await client.close()

@@ -1,0 +1,1 @@
+"""Synapse Vault backend package."""

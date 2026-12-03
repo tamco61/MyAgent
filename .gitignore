@@ -1,0 +1,25 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Environment & local runtime data / personal memory
+.env
+data/
+vault/
+skills/
+memory/
+*.db
+*.db-shm
+*.db-wal
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+
+# macOS / Editors
+.DS_Store
+.vscode/
+.idea/

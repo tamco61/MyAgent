@@ -1,0 +1,101 @@
+"""Tests for VaultManager: tree, wikilinks, backlinks, _context.md inheritance, and chat import."""
+
+from pathlib import Path
+
+import pytest
+
+from backend.vault import VaultManager
+
+
+def test_vault_crud_wikilinks_and_backlinks(tmp_path: Path) -> None:
+    vault = VaultManager(tmp_path / "vault")
+
+    vault.write_note(
+        "Robotics/Actuators.md",
+        "---\ntags: [robotics, hardware]\n---\n\n# Actuators\n\nDepends on [[Rare_Earths|rare earth magnets]].\n",
+    )
+    vault.write_note(
+        "Economics/Rare_Earths.md",
+        "# Rare Earths\n\nCritical for [[Actuators]].\n",
+    )
+
+    act = vault.read_note("Robotics/Actuators.md")
+    assert act["title"] == "Actuators"
+    assert "robotics" in act["tags"]
+    assert act["outgoing_links"] == [{"raw": "Rare_Earths", "resolved_path": "Economics/Rare_Earths.md"}]
+    assert act["backlinks"] == [{"path": "Economics/Rare_Earths.md", "title": "Rare Earths"}]
+
+    nodes, edges = vault.build_wikilink_graph()
+    assert len(nodes) == 2
+    assert len(edges) == 2
+
+
+def test_vault_path_traversal_blocked(tmp_path: Path) -> None:
+    vault = VaultManager(tmp_path / "vault")
+    with pytest.raises(ValueError):
+        vault.resolve_path("../secrets.md")
+
+
+def test_notebook_context_inheritance_and_rule_update(tmp_path: Path) -> None:
+    vault = VaultManager(tmp_path / "vault")
+    vault.write_note("Politics/Sanctions.md", "# Sanctions\n\nAnalysis.\n")
+    vault.update_notebook_context_rule("Politics/Sanctions.md", "Always identify key stakeholders.")
+
+    ctx = vault.get_notebook_context(["Politics/Sanctions.md"])
+    assert "Politics/_context.md" in ctx["context_files"]
+    assert "Always identify key stakeholders." in ctx["rules_text"]
+
+
+def test_import_gemini_transcript_and_json(tmp_path: Path) -> None:
+    vault = VaultManager(tmp_path / "vault")
+
+    transcript = """You said:
+How do tariffs affect robotics?
+
+Gemini said:
+Tariffs raise actuator and magnet BOM costs.
+"""
+    note = vault.import_chat(title="Tariffs Chat", raw_text=transcript, folder="Inbox", tags=["economics"])
+    assert note["path"].startswith("Inbox/Tariffs_Chat")
+    assert "## User" in note["content"]
+    assert "## Assistant" in note["content"]
+
+    json_chat = '[{"role":"user","content":"Hi"},{"role":"model","parts":[{"text":"Hello from Gemini"}]}]'
+    note2 = vault.import_chat(title="JSON Chat", raw_text=json_chat)
+    assert "## User" in note2["content"]
+    assert "Hello from Gemini" in note2["content"]
+
+
+def test_append_to_new_note_avoids_duplicate_h1(tmp_path: Path) -> None:
+    vault = VaultManager(tmp_path / "vault")
+    note = vault.append_to_note("Politics/USSR.md", "# Распад СССР 1991\n\nТекст конспекта.")
+    assert note["title"] == "Распад СССР 1991"
+    assert note["content"].count("\n# ") == 1
+
+
+def test_trash_list_restore_and_context_protection(tmp_path: Path) -> None:
+    vault = VaultManager(tmp_path / "vault")
+    vault.write_note("Economics/Draft.md", "# Draft\n\nTemporary content.")
+    vault.write_note("Economics/_context.md", "# Rules\n\nKeep me safe.")
+
+    # _context.md cannot be trashed
+    with pytest.raises(ValueError):
+        vault.trash_note("Economics/_context.md")
+
+    trashed = vault.trash_note("Economics/Draft.md")
+    assert trashed["original_path"] == "Economics/Draft.md"
+    assert trashed["trash_path"].startswith(".trash/")
+    assert not (tmp_path / "vault" / "Economics" / "Draft.md").exists()
+    assert (tmp_path / "vault" / trashed["trash_path"]).is_file()
+
+    # Trash folder must remain invisible to list_notes
+    assert all("Draft" not in n["path"] for n in vault.list_notes())
+
+    trash_items = vault.list_trash()
+    assert len(trash_items) == 1
+    assert trash_items[0]["original_path"] == "Economics/Draft.md"
+
+    restored = vault.restore_note(trashed["trash_path"])
+    assert restored["path"] == "Economics/Draft.md"
+    assert "Temporary content." in restored["content"]
+    assert vault.list_trash() == []
