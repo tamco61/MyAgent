@@ -1,30 +1,15 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { useCallback, useEffect, useState, type CSSProperties } from 'react';
 import { AlertCircle, X } from 'lucide-react';
 import {
-  appendNote,
-  createNotebook,
   createSession,
-  createSkill,
-  deleteNote,
-  deleteNotebook,
-  deleteSession,
-  deleteSkill,
   getGraph,
   getProvider,
   getRagStats,
   getSessionMessages,
   getVaultTree,
-  importChatNote,
   listSessions,
   listSkills,
-  previewSpecialization,
-  readNote,
-  reindexRag,
-  streamChatTurn,
   updateProvider,
-  updateSession,
-  updateSkill,
-  writeNote,
 } from './api';
 import { ChatPanel } from './components/ChatPanel';
 import { HeaderBar } from './components/HeaderBar';
@@ -33,139 +18,18 @@ import { NewNoteModal } from './components/NewNoteModal';
 import { RoleModal } from './components/RoleModal';
 import { Sidebar } from './components/Sidebar';
 import { WorkspaceCenter } from './components/WorkspaceCenter';
-import type {
-  CenterMode,
-  ChatMessage,
-  ChatSession,
-  GraphData,
-  NoteDetail,
-  NoteSummary,
-  ProviderStatus,
-  ProviderUpdatePayload,
-  RagStats,
-  SkillDef,
-  SkillUpsertPayload,
-  SpecializationState,
-  StoredChatMessage,
-  TreeNode,
-} from './types';
-
-function normalizeStoredMessages(items: StoredChatMessage[]): ChatMessage[] {
-  return items.map((m) => ({
-    id: m.id,
-    role: m.role,
-    content: m.content,
-    tool_calls: m.meta?.tool_calls ?? [],
-    citations: m.meta?.citations ?? [],
-    active_skills: m.meta?.active_skills ?? [],
-    isError: Boolean(m.meta?.error),
-    provider: m.meta?.provider,
-    model: m.meta?.model,
-    created_at: m.created_at,
-  }));
-}
-
-function collectFolderNames(nodes: TreeNode[]): string[] {
-  const out: string[] = [];
-  for (const n of nodes) {
-    if (n.type === 'folder') {
-      out.push(n.path);
-      out.push(...collectFolderNames(n.children));
-    }
-  }
-  return out;
-}
-
-const DEFAULT_SIDEBAR_WIDTH = 272;
-const MIN_SIDEBAR_WIDTH = 200;
-const MAX_SIDEBAR_WIDTH = 480;
-const DEFAULT_CHAT_WIDTH = 420;
-const MIN_CHAT_WIDTH = 320;
-const MAX_CHAT_WIDTH = 760;
-const MIN_CENTER_WIDTH = 320;
-const LS_SIDEBAR_KEY = 'synapse.layout.sidebarWidth';
-const LS_CHAT_KEY = 'synapse.layout.chatWidth';
-const LS_SIDEBAR_OPEN_KEY = 'synapse.layout.sidebarOpen';
-const LS_CHAT_OPEN_KEY = 'synapse.layout.chatOpen';
-
-function readStoredWidth(key: string, fallback: number, min: number, max: number): number {
-  try {
-    const raw = window.localStorage.getItem(key);
-    if (!raw) return fallback;
-    const parsed = Number(raw);
-    if (!Number.isFinite(parsed)) return fallback;
-    return Math.min(max, Math.max(min, parsed));
-  } catch {
-    return fallback;
-  }
-}
-
-function readStoredBool(key: string, fallback: boolean): boolean {
-  try {
-    const raw = window.localStorage.getItem(key);
-    if (raw === 'true') return true;
-    if (raw === 'false') return false;
-    return fallback;
-  } catch {
-    return fallback;
-  }
-}
+import { useChatState } from './hooks/useChatState';
+import { useVaultState } from './hooks/useVaultState';
+import {
+  DEFAULT_CHAT_WIDTH,
+  DEFAULT_SIDEBAR_WIDTH,
+  useWorkspaceLayout,
+} from './hooks/useWorkspaceLayout';
+import type { ProviderStatus, ProviderUpdatePayload, SkillDef } from './types';
 
 export function App() {
   const [provider, setProvider] = useState<ProviderStatus | null>(null);
-  const [ragStats, setRagStats] = useState<RagStats | null>(null);
-  const [reindexing, setReindexing] = useState(false);
-
-  const [tree, setTree] = useState<TreeNode[]>([]);
-  const [notes, setNotes] = useState<NoteSummary[]>([]);
-  const [activeNote, setActiveNote] = useState<NoteDetail | null>(null);
-  const [noteLoading, setNoteLoading] = useState(false);
-  const [centerMode, setCenterMode] = useState<CenterMode>('preview');
-
-  const [scopePaths, setScopePaths] = useState<string[]>([]);
-  const [scopeOnly, setScopeOnly] = useState(false);
-  const [searchQuery, setSearchQuery] = useState('');
-
-  const [graphData, setGraphData] = useState<GraphData | null>(null);
-  const [graphLoading, setGraphLoading] = useState(false);
-  const [includeSemantic, setIncludeSemantic] = useState(true);
-
-  const [allSkills, setAllSkills] = useState<SkillDef[]>([]);
-  const [pinnedSkills, setPinnedSkills] = useState<string[]>([]);
-  const [specialization, setSpecialization] = useState<SpecializationState>({
-    active_skills: [],
-    notebook_rules: '',
-    context_files: [],
-  });
-  const [enableWeb, setEnableWeb] = useState(false);
-
-  const [sessions, setSessions] = useState<ChatSession[]>([]);
-  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [isStreaming, setIsStreaming] = useState(false);
-  const streamAbortRef = useRef<AbortController | null>(null);
-
   const [importOpen, setImportOpen] = useState(false);
-  const [mobilePane, setMobilePane] = useState<'sidebar' | 'workspace' | 'chat'>('chat');
-  const [sidebarWidth, setSidebarWidth] = useState(() =>
-    readStoredWidth(LS_SIDEBAR_KEY, DEFAULT_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH)
-  );
-  const [chatWidth, setChatWidth] = useState(() =>
-    readStoredWidth(LS_CHAT_KEY, DEFAULT_CHAT_WIDTH, MIN_CHAT_WIDTH, MAX_CHAT_WIDTH)
-  );
-  const [sidebarOpen, setSidebarOpen] = useState(() =>
-    readStoredBool(LS_SIDEBAR_OPEN_KEY, true)
-  );
-  const [chatOpen, setChatOpen] = useState(() =>
-    readStoredBool(LS_CHAT_OPEN_KEY, true)
-  );
-  const [draggingPane, setDraggingPane] = useState<'sidebar' | 'chat' | null>(null);
-  const layoutRef = useRef<HTMLDivElement>(null);
-  const dragStartRef = useRef<{
-    pane: 'sidebar' | 'chat';
-    startX: number;
-    startWidth: number;
-  } | null>(null);
   const [newNoteModal, setNewNoteModal] = useState<{
     open: boolean;
     title: string;
@@ -175,114 +39,37 @@ export function App() {
     open: boolean;
     role: SkillDef | null;
   }>({ open: false, role: null });
-
   const [toastError, setToastError] = useState<string | null>(null);
 
-  const activeNotePathRef = useRef<string | null>(null);
-  activeNotePathRef.current = activeNote?.path ?? null;
-  const noteRequestIdRef = useRef(0);
-  const noteDirtyRef = useRef(false);
-  const isStreamingRef = useRef(false);
-  const sessionReqIdRef = useRef(0);
-  const activeSessionIdRef = useRef<string | null>(null);
-  activeSessionIdRef.current = activeSessionId;
-  const includeSemanticRef = useRef(includeSemantic);
-  includeSemanticRef.current = includeSemantic;
-  const sidebarWidthRef = useRef(sidebarWidth);
-  sidebarWidthRef.current = sidebarWidth;
-  const chatWidthRef = useRef(chatWidth);
-  chatWidthRef.current = chatWidth;
-  const [specRefreshTick, setSpecRefreshTick] = useState(0);
-
-  useEffect(() => {
-    const onBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (noteDirtyRef.current) {
-        e.preventDefault();
-        e.returnValue = '';
-      }
-    };
-    window.addEventListener('beforeunload', onBeforeUnload);
-    return () => window.removeEventListener('beforeunload', onBeforeUnload);
-  }, []);
-
-  const confirmDiscardIfDirty = useCallback((nextPath?: string): boolean => {
-    if (!noteDirtyRef.current) return true;
-    if (nextPath && activeNotePathRef.current === nextPath) return true;
-    return window.confirm('Есть несохранённые изменения. Продолжить без сохранения?');
-  }, []);
-
   const showError = useCallback((err: unknown, fallback = 'Произошла ошибка') => {
-    const msg = err instanceof Error ? err.message : fallback;
+    const msg =
+      typeof err === 'string'
+        ? err
+        : err instanceof Error
+          ? err.message
+          : fallback;
     setToastError(msg);
   }, []);
 
-  const refreshVaultTree = useCallback(async () => {
-    const res = await getVaultTree();
-    setTree(res.tree);
-    setNotes(res.notes);
-    return res;
-  }, []);
+  const vault = useVaultState({ showError });
+  const chat = useChatState({
+    activeNotePath: vault.activeNote?.path ?? null,
+    activeNotebook: vault.activeNotebook,
+    scopePaths: vault.scopePaths,
+    scopeOnly: vault.scopeOnly,
+    refreshVaultTree: vault.refreshVaultTree,
+    refreshRagStats: vault.refreshRagStats,
+    refreshGraph: vault.refreshGraph,
+    includeSemanticRef: vault.includeSemanticRef,
+    onVaultUpdatedFromStream: vault.handleVaultUpdatedFromStream,
+    showError,
+  });
 
-  const refreshRagStats = useCallback(async () => {
-    const stats = await getRagStats();
-    setRagStats(stats);
-    return stats;
-  }, []);
-
-  const refreshGraph = useCallback(async (semantic = includeSemantic) => {
-    setGraphLoading(true);
-    try {
-      const g = await getGraph(semantic);
-      setGraphData(g);
-    } catch (err) {
-      showError(err, 'Не удалось загрузить граф связей');
-    } finally {
-      setGraphLoading(false);
-    }
-  }, [includeSemantic, showError]);
-
-  const openNote = useCallback(
-    async (path: string, switchToPreview = true) => {
-      if (activeNotePathRef.current !== path && !confirmDiscardIfDirty(path)) {
-        return;
-      }
-      const reqId = ++noteRequestIdRef.current;
-      setNoteLoading(true);
-      try {
-        const note = await readNote(path);
-        if (noteRequestIdRef.current !== reqId) return;
-        noteDirtyRef.current = false;
-        setActiveNote(note);
-        if (switchToPreview) {
-          setCenterMode('preview');
-        }
-      } catch (err) {
-        if (noteRequestIdRef.current !== reqId) return;
-        showError(err, `Не удалось открыть заметку: ${path}`);
-      } finally {
-        if (noteRequestIdRef.current === reqId) {
-          setNoteLoading(false);
-        }
-      }
-    },
-    [confirmDiscardIfDirty, showError]
-  );
-
-  const closeNote = useCallback(
-    (force = false) => {
-      if (!force && !confirmDiscardIfDirty()) {
-        return;
-      }
-      noteDirtyRef.current = false;
-      noteRequestIdRef.current += 1;
-      setActiveNote(null);
-      setNoteLoading(false);
-      setCenterMode((prev) => (prev === 'edit' ? 'preview' : prev));
-    },
-    [confirmDiscardIfDirty]
-  );
+  const layout = useWorkspaceLayout({ showCenter: vault.showCenter });
 
   // Initial App Bootstrap
+  const { hydrateVault } = vault;
+  const { hydrateChat } = chat;
   useEffect(() => {
     let cancelled = false;
 
@@ -299,26 +86,33 @@ export function App() {
         if (cancelled) return;
 
         setProvider(provRes);
-        setTree(treeRes.tree);
-        setNotes(treeRes.notes);
-        setRagStats(statsRes);
-        setAllSkills(skillsRes.skills);
-        setGraphData(graphRes);
+        hydrateVault({
+          tree: treeRes.tree,
+          notes: treeRes.notes,
+          ragStats: statsRes,
+          graphData: graphRes,
+        });
 
         if (sessRes.sessions.length > 0) {
-          setSessions(sessRes.sessions);
           const firstId = sessRes.sessions[0].id;
-          setActiveSessionId(firstId);
           const hist = await getSessionMessages(firstId);
           if (!cancelled) {
-            setMessages(normalizeStoredMessages(hist.messages));
+            hydrateChat({
+              skills: skillsRes.skills,
+              sessions: sessRes.sessions,
+              activeSessionId: firstId,
+              messages: hist.messages,
+            });
           }
         } else {
           const created = await createSession('Новый диалог');
           if (!cancelled) {
-            setSessions([created]);
-            setActiveSessionId(created.id);
-            setMessages([]);
+            hydrateChat({
+              skills: skillsRes.skills,
+              sessions: [created],
+              activeSessionId: created.id,
+              messages: [],
+            });
           }
         }
       } catch (err) {
@@ -332,175 +126,16 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [showError]);
-
-  const activeSessionNotebook = useMemo(() => {
-    const activeSession = sessions.find((s) => s.id === activeSessionId) ?? sessions[0] ?? null;
-    return (activeSession?.notebook ?? '').trim();
-  }, [sessions, activeSessionId]);
-
-  // Keep specialization strip synced with open note, active session notebook, checked scope, and pinned skills
-  useEffect(() => {
-    const controller = new AbortController();
-    const syncSpec = async () => {
-      try {
-        const spec = await previewSpecialization(
-          {
-            active_note: activeNote?.path ?? null,
-            notebook: activeSessionNotebook || null,
-            scope_paths: scopePaths,
-            pinned_skills: pinnedSkills,
-          },
-          controller.signal
-        );
-        if (!controller.signal.aborted) {
-          setSpecialization(spec);
-        }
-      } catch (err) {
-        if ((err as Error)?.name !== 'AbortError') {
-          // Non-fatal preview error
-        }
-      }
-    };
-    void syncSpec();
-    return () => {
-      controller.abort();
-    };
-  }, [activeNote?.path, activeSessionNotebook, scopePaths, pinnedSkills, allSkills, specRefreshTick]);
-
-  // Toggle semantic bridges on graph
-  const handleToggleSemantic = useCallback(() => {
-    setIncludeSemantic((prev) => {
-      const next = !prev;
-      void refreshGraph(next);
-      return next;
-    });
-  }, [refreshGraph]);
+  }, [hydrateChat, hydrateVault, showError]);
 
   const handleUpdateProvider = async (payload: ProviderUpdatePayload) => {
     const updated = await updateProvider(payload);
     setProvider(updated);
   };
 
-  const handleReindex = async () => {
-    setReindexing(true);
-    try {
-      const res = await reindexRag(false);
-      setRagStats(res);
-      await Promise.all([refreshVaultTree(), refreshGraph(includeSemantic)]);
-    } catch (err) {
-      showError(err, 'Ошибка синхронизации');
-    } finally {
-      setReindexing(false);
-    }
-  };
-
-  const handleToggleScopePath = (path: string) => {
-    setScopePaths((prev) =>
-      prev.includes(path) ? prev.filter((p) => p !== path) : [...prev, path]
-    );
-  };
-
-  const handleSaveNote = async (path: string, content: string) => {
-    try {
-      const updated = await writeNote(path, content);
-      noteDirtyRef.current = false;
-      setActiveNote(updated);
-      await Promise.all([refreshVaultTree(), refreshRagStats(), refreshGraph(includeSemantic)]);
-    } catch (err) {
-      showError(err, `Не удалось сохранить заметку: ${path}`);
-      throw err;
-    }
-  };
-
-  const handleDeleteNotes = async (paths: string[]) => {
-    const uniquePaths = Array.from(new Set(paths.map((p) => p.trim()).filter(Boolean)));
-    if (uniquePaths.length === 0) return;
-
-    const deletedPaths: string[] = [];
-    for (const p of uniquePaths) {
-      try {
-        await deleteNote(p);
-        deletedPaths.push(p);
-      } catch (err) {
-        showError(err, `Не удалось удалить заметку: ${p}`);
-      }
-    }
-
-    if (deletedPaths.length === 0) return;
-
-    const deletedSet = new Set(deletedPaths);
-    const remainingScope = scopePaths.filter((p) => !deletedSet.has(p));
-    setScopePaths(remainingScope);
-    if (remainingScope.length === 0) {
-      setScopeOnly(false);
-    }
-
-    await refreshVaultTree();
-    await Promise.all([refreshRagStats(), refreshGraph(includeSemantic)]);
-    if (activeNote && deletedSet.has(activeNote.path)) {
-      closeNote(true);
-    }
-  };
-
-  const handleCreateNotebook = async (folderPath: string) => {
-    await createNotebook(folderPath);
-    await refreshVaultTree();
-  };
-
-  const handleDeleteNotebook = async (folderPath: string) => {
-    try {
-      await deleteNotebook(folderPath);
-      const prefix = `${folderPath.replace(/\/+$/, '')}/`;
-      const remainingScope = scopePaths.filter(
-        (p) => p !== folderPath && !p.startsWith(prefix)
-      );
-      setScopePaths(remainingScope);
-      if (remainingScope.length === 0) {
-        setScopeOnly(false);
-      }
-
-      await refreshVaultTree();
-      await Promise.all([refreshRagStats(), refreshGraph(includeSemantic)]);
-      if (
-        activeNote &&
-        (activeNote.path === folderPath || activeNote.path.startsWith(prefix))
-      ) {
-        closeNote(true);
-      }
-    } catch (err) {
-      showError(err, `Не удалось удалить блокнот: ${folderPath}`);
-    }
-  };
-
-  const handleCreateNote = async (path: string, content: string) => {
-    const created = await writeNote(path, content);
-    if (!noteDirtyRef.current || confirmDiscardIfDirty()) {
-      noteDirtyRef.current = false;
-      setActiveNote(created);
-      setCenterMode('edit');
-    }
-    await Promise.all([refreshVaultTree(), refreshRagStats(), refreshGraph(includeSemantic)]);
-  };
-
-  const handleImportChat = async (payload: {
-    title: string;
-    raw_text: string;
-    folder: string;
-    tags: string[];
-  }) => {
-    const created = await importChatNote(payload);
-    if (!noteDirtyRef.current || confirmDiscardIfDirty()) {
-      noteDirtyRef.current = false;
-      setActiveNote(created);
-      setCenterMode('preview');
-    }
-    await Promise.all([refreshVaultTree(), refreshRagStats(), refreshGraph(includeSemantic)]);
-  };
-
   const handleOfferCreateNote = (target: string) => {
-    const currentFolder = activeNote?.path.includes('/')
-      ? activeNote.path.split('/')[0]
+    const currentFolder = vault.activeNote?.path.includes('/')
+      ? vault.activeNote.path.split('/')[0]
       : '';
     setNewNoteModal({
       open: true,
@@ -511,587 +146,33 @@ export function App() {
 
   const handleChatWikilinkClick = (target: string, resolvedPath: string | null) => {
     if (resolvedPath) {
-      void openNote(resolvedPath, true);
+      void vault.openNote(resolvedPath, true);
     } else {
       handleOfferCreateNote(target);
     }
   };
 
-  // Sessions
-  const handleSelectSession = async (sessionId: string) => {
-    if (isStreamingRef.current) return;
-    const reqId = ++sessionReqIdRef.current;
-    setActiveSessionId(sessionId);
-    try {
-      const hist = await getSessionMessages(sessionId);
-      if (sessionReqIdRef.current !== reqId) return;
-      setMessages(normalizeStoredMessages(hist.messages));
-    } catch (err) {
-      if (sessionReqIdRef.current !== reqId) return;
-      showError(err, 'Не удалось загрузить историю диалога');
-    }
-  };
-
-  const activeNotebook = activeNote?.path.includes('/') ? activeNote.path.split('/')[0] : '';
-
-  const handleCreateSession = async () => {
-    if (isStreamingRef.current) return;
-    try {
-      const created = await createSession(
-        'Новый диалог',
-        activeNote ? [activeNote.path] : [],
-        activeNotebook
-      );
-      setSessions((prev) => [created, ...prev]);
-      setActiveSessionId(created.id);
-      setMessages([]);
-    } catch (err) {
-      showError(err, 'Не удалось создать диалог');
-    }
-  };
-
-  const handleUpdateSession = async (
-    sessionId: string,
-    payload: { title?: string; notebook?: string }
-  ) => {
-    try {
-      const updated = await updateSession(sessionId, payload);
-      setSessions((prev) => prev.map((s) => (s.id === sessionId ? updated : s)));
-    } catch (err) {
-      showError(err, 'Не удалось обновить диалог');
-    }
-  };
-
-  const handleDeleteSession = async (sessionId: string) => {
-    if (isStreamingRef.current) return;
-    try {
-      await deleteSession(sessionId);
-      let remainingSnapshot: ChatSession[] = [];
-      setSessions((prev) => {
-        remainingSnapshot = prev.filter((s) => s.id !== sessionId);
-        return remainingSnapshot;
-      });
-
-      if (sessionId !== activeSessionIdRef.current) {
-        return;
-      }
-
-      if (remainingSnapshot.length > 0) {
-        const nextId = remainingSnapshot[0].id;
-        const reqId = ++sessionReqIdRef.current;
-        setActiveSessionId(nextId);
-        const hist = await getSessionMessages(nextId);
-        if (sessionReqIdRef.current === reqId) {
-          setMessages(normalizeStoredMessages(hist.messages));
-        }
-      } else {
-        const created = await createSession(
-          'Новый диалог',
-          activeNote ? [activeNote.path] : [],
-          activeNotebook
-        );
-        setSessions([created]);
-        setActiveSessionId(created.id);
-        setMessages([]);
-      }
-    } catch (err) {
-      showError(err, 'Не удалось удалить диалог');
-    }
-  };
-
-  const handleTogglePinSkill = (skillId: string) => {
-    setPinnedSkills((prev) =>
-      prev.includes(skillId) ? prev.filter((id) => id !== skillId) : [...prev, skillId]
-    );
-  };
-
-  const handleSaveRole = async (
-    payload: SkillUpsertPayload,
-    opts: { roleId?: string; pinAfterCreate?: boolean }
-  ) => {
-    let saved: SkillDef;
-    if (opts.roleId) {
-      saved = await updateSkill(opts.roleId, payload);
-    } else {
-      saved = await createSkill(payload);
-    }
-    const skillsRes = await listSkills();
-    setAllSkills(skillsRes.skills);
-    if (!opts.roleId && opts.pinAfterCreate) {
-      setPinnedSkills((prev) => (prev.includes(saved.id) ? prev : [...prev, saved.id]));
-    }
-  };
-
-  const handleDeleteRole = async (roleId: string) => {
-    await deleteSkill(roleId);
-    setPinnedSkills((prev) => prev.filter((id) => id !== roleId));
-    const skillsRes = await listSkills();
-    setAllSkills(skillsRes.skills);
-  };
-
-  const handleSaveThoughtToNote = async (payload: {
-    path: string;
-    content: string;
-    heading?: string | null;
-  }): Promise<string> => {
-    if (
-      activeNotePathRef.current === payload.path &&
-      noteDirtyRef.current &&
-      !window.confirm('Есть несохранённые изменения в открытой заметке. Перезаписать её?')
-    ) {
-      throw new Error('Сохранение отменено: в открытой заметке есть несохранённые правки.');
-    }
-    const saved = await appendNote({
-      path: payload.path,
-      content: payload.content,
-      heading: payload.heading ?? null,
-    });
-    if (activeNotePathRef.current === saved.path) {
-      noteDirtyRef.current = false;
-      setActiveNote(saved);
-    }
-    await Promise.all([refreshVaultTree(), refreshRagStats(), refreshGraph(includeSemantic)]);
-    return saved.path;
-  };
-
-  const handleSendMessage = async (text: string) => {
-    if (isStreamingRef.current) return;
-    isStreamingRef.current = true;
-    setIsStreaming(true);
-
-    const assistantMsgId = `assistant-${Date.now()}`;
-    let streamRegistered = false;
-
-    try {
-      let sessionId = activeSessionIdRef.current;
-      if (!sessionId) {
-        const created = await createSession(
-          'Новый диалог',
-          activeNote ? [activeNote.path] : [],
-          activeNotebook
-        );
-        sessionId = created.id;
-        setSessions((prev) => [created, ...prev]);
-        setActiveSessionId(sessionId);
-      }
-
-      const userMsg: ChatMessage = {
-        id: `user-${Date.now()}`,
-        role: 'user',
-        content: text,
-        tool_calls: [],
-        citations: [],
-        active_skills: [],
-      };
-      const assistantMsg: ChatMessage = {
-        id: assistantMsgId,
-        role: 'assistant',
-        content: '',
-        tool_calls: [],
-        citations: [],
-        active_skills: specialization.active_skills,
-        isStreaming: true,
-      };
-
-      setMessages((prev) => [...prev, userMsg, assistantMsg]);
-      streamRegistered = true;
-
-      const abortController = new AbortController();
-      streamAbortRef.current = abortController;
-      let vaultTouched = false;
-
-      await streamChatTurn(
-        {
-          session_id: sessionId,
-          message: text,
-          active_note: activeNote?.path ?? null,
-          scope_paths: scopePaths,
-          scope_only: scopeOnly && scopePaths.length > 0,
-          pinned_skills: pinnedSkills,
-          enable_web: enableWeb,
-        },
-        (ev) => {
-          if (ev.type === 'specialization') {
-            setSpecialization({
-              active_skills: ev.active_skills,
-              notebook_rules: ev.notebook_rules,
-              context_files: ev.context_files,
-            });
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === assistantMsgId ? { ...m, active_skills: ev.active_skills } : m
-              )
-            );
-          } else if (ev.type === 'token') {
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === assistantMsgId ? { ...m, content: m.content + ev.delta } : m
-              )
-            );
-          } else if (ev.type === 'tool_call') {
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === assistantMsgId
-                  ? {
-                      ...m,
-                      tool_calls: [
-                        ...m.tool_calls,
-                        {
-                          call_id: ev.call_id,
-                          name: ev.name,
-                          arguments: ev.arguments,
-                          output_preview: ev.output_preview,
-                          status: 'running',
-                        },
-                      ],
-                    }
-                  : m
-              )
-            );
-          } else if (ev.type === 'tool_output') {
-            setMessages((prev) =>
-              prev.map((m) => {
-                if (m.id !== assistantMsgId) return m;
-                let matched = false;
-                let updatedCalls = m.tool_calls.map((tc) => {
-                  if (ev.call_id && tc.call_id === ev.call_id) {
-                    matched = true;
-                    return { ...tc, output_preview: ev.output_preview, status: 'done' as const };
-                  }
-                  return tc;
-                });
-                if (!matched) {
-                  let fallbackDone = false;
-                  updatedCalls = m.tool_calls.map((tc) => {
-                    if (!fallbackDone && tc.status === 'running' && tc.name === ev.name) {
-                      fallbackDone = true;
-                      return { ...tc, output_preview: ev.output_preview, status: 'done' as const };
-                    }
-                    return tc;
-                  });
-                }
-                const mergedCitations = [...m.citations];
-                for (const c of ev.citations) {
-                  if (c && !mergedCitations.includes(c)) {
-                    mergedCitations.push(c);
-                  }
-                }
-                return { ...m, tool_calls: updatedCalls, citations: mergedCitations };
-              })
-            );
-          } else if (ev.type === 'vault_updated') {
-            vaultTouched = true;
-            void refreshVaultTree();
-            void refreshRagStats();
-            void refreshGraph(includeSemanticRef.current);
-            if (activeNotePathRef.current) {
-              const currentPath = activeNotePathRef.current;
-              void readNote(currentPath)
-                .then((n) => {
-                  if (activeNotePathRef.current !== currentPath) return;
-                  if (noteDirtyRef.current) {
-                    setToastError('Агент обновил открытую заметку на диске; сохраните или закройте ваши правки.');
-                    return;
-                  }
-                  setActiveNote(n);
-                })
-                .catch((err: unknown) => {
-                  if (activeNotePathRef.current !== currentPath) return;
-                  const msg = err instanceof Error ? err.message.toLowerCase() : '';
-                  if (msg.includes('404') || msg.includes('not found')) {
-                    setScopePaths((prev) => {
-                      const next = prev.filter((p) => p !== currentPath);
-                      if (next.length === 0) setScopeOnly(false);
-                      return next;
-                    });
-                    closeNote(true);
-                  }
-                });
-            }
-            setSpecRefreshTick((n) => n + 1);
-          } else if (ev.type === 'skills_updated') {
-            void listSkills()
-              .then((res) => {
-                setAllSkills(res.skills);
-                const validIds = new Set(res.skills.map((s) => s.id));
-                setPinnedSkills((prev) => prev.filter((id) => validIds.has(id)));
-              })
-              .catch(() => {});
-          } else if (ev.type === 'done') {
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === assistantMsgId
-                  ? {
-                      ...m,
-                      id: ev.message_id,
-                      content: ev.full_text,
-                      tool_calls: ev.tool_calls,
-                      citations: ev.citations,
-                      active_skills: ev.active_skills,
-                      isStreaming: false,
-                    }
-                  : m
-              )
-            );
-          } else if (ev.type === 'error') {
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === assistantMsgId
-                  ? {
-                      ...m,
-                      id: ev.message_id ?? m.id,
-                      content: ev.message,
-                      isError: true,
-                      isStreaming: false,
-                    }
-                  : m
-              )
-            );
-          }
-        },
-        abortController.signal
-      );
-
-      // Refresh session list (for auto-generated title) and stats
-      const sessList = await listSessions();
-      setSessions(sessList.sessions);
-      if (vaultTouched) {
-        await Promise.all([
-          refreshVaultTree(),
-          refreshRagStats(),
-          refreshGraph(includeSemanticRef.current),
-        ]);
-      } else {
-        await refreshRagStats();
-      }
-    } catch (err) {
-      if ((err as Error)?.name === 'AbortError') {
-        if (streamRegistered) {
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.id === assistantMsgId
-                ? {
-                    ...m,
-                    content: m.content || '*(Генерация остановлена пользователем)*',
-                    isStreaming: false,
-                  }
-                : m
-            )
-          );
-        }
-      } else {
-        const errText = err instanceof Error ? err.message : 'Ошибка соединения со стримом';
-        if (streamRegistered) {
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.id === assistantMsgId
-                ? { ...m, content: errText, isError: true, isStreaming: false }
-                : m
-            )
-          );
-        } else {
-          showError(err, errText);
-        }
-      }
-    } finally {
-      if (streamRegistered) {
-        setMessages((prev) =>
-          prev.map((m) => (m.id === assistantMsgId && m.isStreaming ? { ...m, isStreaming: false } : m))
-        );
-      }
-      isStreamingRef.current = false;
-      setIsStreaming(false);
-      streamAbortRef.current = null;
-    }
-  };
-
-  const handleStopStreaming = () => {
-    streamAbortRef.current?.abort();
-  };
-
-  const folderNames = useMemo(() => collectFolderNames(tree), [tree]);
-
-  const allTags = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const n of notes) {
-      for (const t of n.tags) {
-        const clean = t.trim();
-        if (clean) counts.set(clean, (counts.get(clean) ?? 0) + 1);
-      }
-    }
-    return Array.from(counts.entries())
-      .map(([tag, count]) => ({ tag, count }))
-      .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag));
-  }, [notes]);
-
-  // Cited paths across active session messages (for GraphView glow highlight)
-  const citedPaths = useMemo(() => {
-    const out: string[] = [];
-    for (const msg of messages) {
-      for (const c of msg.citations) {
-        if (c && !out.includes(c)) out.push(c);
-      }
-    }
-    return out;
-  }, [messages]);
-
-  const showCenter = Boolean(activeNote || noteLoading || centerMode === 'graph');
-  const showWorkspaceCenter = showCenter || !chatOpen;
-
-  useEffect(() => {
-    try {
-      window.localStorage.setItem(LS_SIDEBAR_KEY, String(sidebarWidth));
-    } catch {
-      // Ignore storage errors in restricted environments
-    }
-  }, [sidebarWidth]);
-
-  useEffect(() => {
-    try {
-      window.localStorage.setItem(LS_CHAT_KEY, String(chatWidth));
-    } catch {
-      // Ignore storage errors in restricted environments
-    }
-  }, [chatWidth]);
-
-  useEffect(() => {
-    try {
-      window.localStorage.setItem(LS_SIDEBAR_OPEN_KEY, String(sidebarOpen));
-    } catch {
-      // Ignore storage errors in restricted environments
-    }
-  }, [sidebarOpen]);
-
-  useEffect(() => {
-    try {
-      window.localStorage.setItem(LS_CHAT_OPEN_KEY, String(chatOpen));
-    } catch {
-      // Ignore storage errors in restricted environments
-    }
-  }, [chatOpen]);
-
-  useEffect(() => {
-    if (!showCenter && mobilePane === 'workspace') {
-      setMobilePane('chat');
-    }
-  }, [showCenter, mobilePane]);
-
-  useEffect(() => {
-    if (!draggingPane) return;
-
-    document.body.style.cursor = 'col-resize';
-    document.body.style.userSelect = 'none';
-
-    const onMouseMove = (ev: MouseEvent) => {
-      const drag = dragStartRef.current;
-      const total = layoutRef.current?.clientWidth ?? window.innerWidth;
-      if (!drag) return;
-
-      if (drag.pane === 'sidebar') {
-        const rightReserve = showWorkspaceCenter
-          ? MIN_CENTER_WIDTH + (chatOpen ? chatWidthRef.current : 0)
-          : MIN_CHAT_WIDTH;
-        const maxAllowed = Math.min(MAX_SIDEBAR_WIDTH, total - rightReserve);
-        const clampedMax = Math.max(MIN_SIDEBAR_WIDTH, maxAllowed);
-        const next = Math.min(
-          clampedMax,
-          Math.max(MIN_SIDEBAR_WIDTH, drag.startWidth + (ev.clientX - drag.startX))
-        );
-        setSidebarWidth(next);
-      } else {
-        const usedLeft = sidebarOpen ? sidebarWidthRef.current : 0;
-        const maxAllowed = Math.min(
-          MAX_CHAT_WIDTH,
-          total - usedLeft - MIN_CENTER_WIDTH
-        );
-        const clampedMax = Math.max(MIN_CHAT_WIDTH, maxAllowed);
-        const next = Math.min(
-          clampedMax,
-          Math.max(MIN_CHAT_WIDTH, drag.startWidth + (drag.startX - ev.clientX))
-        );
-        setChatWidth(next);
-      }
-    };
-
-    const onMouseUp = () => {
-      dragStartRef.current = null;
-      setDraggingPane(null);
-    };
-
-    window.addEventListener('mousemove', onMouseMove);
-    window.addEventListener('mouseup', onMouseUp);
-    return () => {
-      document.body.style.cursor = '';
-      document.body.style.userSelect = '';
-      window.removeEventListener('mousemove', onMouseMove);
-      window.removeEventListener('mouseup', onMouseUp);
-    };
-  }, [draggingPane, sidebarOpen, chatOpen, showWorkspaceCenter]);
-
-  useEffect(() => {
-    if (draggingPane) return;
-    const clampWidthsToViewport = () => {
-      if (window.innerWidth < 1024) return;
-      const total = layoutRef.current?.clientWidth ?? window.innerWidth;
-
-      if (sidebarOpen) {
-        const rightReserve = showWorkspaceCenter
-          ? MIN_CENTER_WIDTH + (chatOpen ? chatWidth : 0)
-          : MIN_CHAT_WIDTH;
-        const maxSide = Math.max(
-          MIN_SIDEBAR_WIDTH,
-          Math.min(MAX_SIDEBAR_WIDTH, total - rightReserve)
-        );
-        if (sidebarWidth > maxSide) {
-          setSidebarWidth(maxSide);
-        }
-        const effectiveSide = Math.min(sidebarWidth, maxSide);
-        if (showWorkspaceCenter && chatOpen) {
-          const maxChat = Math.max(
-            MIN_CHAT_WIDTH,
-            Math.min(MAX_CHAT_WIDTH, total - effectiveSide - MIN_CENTER_WIDTH)
-          );
-          if (chatWidth > maxChat) {
-            setChatWidth(maxChat);
-          }
-        }
-      } else if (showWorkspaceCenter && chatOpen) {
-        const maxChat = Math.max(
-          MIN_CHAT_WIDTH,
-          Math.min(MAX_CHAT_WIDTH, total - MIN_CENTER_WIDTH)
-        );
-        if (chatWidth > maxChat) {
-          setChatWidth(maxChat);
-        }
-      }
-    };
-
-    clampWidthsToViewport();
-    window.addEventListener('resize', clampWidthsToViewport);
-    return () => window.removeEventListener('resize', clampWidthsToViewport);
-  }, [draggingPane, sidebarOpen, chatOpen, showWorkspaceCenter, sidebarWidth, chatWidth]);
-
   const handleToggleGraph = useCallback(() => {
-    if (centerMode === 'graph') {
-      setCenterMode('preview');
-      if (!activeNote) {
-        setMobilePane('chat');
+    if (vault.centerMode === 'graph') {
+      vault.setCenterMode('preview');
+      if (!vault.activeNote) {
+        layout.setMobilePane('chat');
       }
     } else {
-      setCenterMode('graph');
-      setMobilePane('workspace');
-      void refreshGraph(includeSemantic);
+      vault.setCenterMode('graph');
+      layout.setMobilePane('workspace');
+      void vault.refreshGraph(vault.includeSemantic);
     }
-  }, [centerMode, activeNote, includeSemantic, refreshGraph]);
+  }, [layout, vault]);
 
   return (
     <div className="h-screen w-screen overflow-hidden flex flex-col bg-[#0b0e14] text-slate-100">
       <HeaderBar
-        sidebarOpen={sidebarOpen}
-        chatOpen={chatOpen}
-        graphOpen={centerMode === 'graph'}
-        onToggleSidebar={() => setSidebarOpen((v) => !v)}
-        onToggleChat={() => setChatOpen((v) => !v)}
+        sidebarOpen={layout.sidebarOpen}
+        chatOpen={layout.chatOpen}
+        graphOpen={vault.centerMode === 'graph'}
+        onToggleSidebar={layout.toggleSidebar}
+        onToggleChat={layout.toggleChat}
         onToggleGraph={handleToggleGraph}
         onOpenNewNote={() => setNewNoteModal({ open: true, title: '', folder: '' })}
         onOpenImport={() => setImportOpen(true)}
@@ -1101,33 +182,33 @@ export function App() {
       <div className="flex lg:hidden shrink-0 border-b border-slate-800/90 bg-[#0e131c] px-3 py-1.5 gap-1.5 text-xs">
         <button
           type="button"
-          onClick={() => setMobilePane('sidebar')}
+          onClick={() => layout.setMobilePane('sidebar')}
           className={`flex-1 py-1 rounded-md font-medium transition cursor-pointer ${
-            mobilePane === 'sidebar'
+            layout.mobilePane === 'sidebar'
               ? 'bg-slate-800 text-slate-100'
               : 'text-slate-400 hover:text-slate-200'
           }`}
         >
-          Vault ({notes.length})
+          Vault ({vault.notes.length})
         </button>
-        {showCenter && (
+        {vault.showCenter && (
           <button
             type="button"
-            onClick={() => setMobilePane('workspace')}
+            onClick={() => layout.setMobilePane('workspace')}
             className={`flex-1 py-1 rounded-md font-medium transition cursor-pointer ${
-              mobilePane === 'workspace'
+              layout.mobilePane === 'workspace'
                 ? 'bg-slate-800 text-slate-100'
                 : 'text-slate-400 hover:text-slate-200'
             }`}
           >
-            {centerMode === 'graph' ? 'Граф' : 'Заметка'}
+            {vault.centerMode === 'graph' ? 'Граф' : 'Заметка'}
           </button>
         )}
         <button
           type="button"
-          onClick={() => setMobilePane('chat')}
+          onClick={() => layout.setMobilePane('chat')}
           className={`flex-1 py-1 rounded-md font-medium transition cursor-pointer ${
-            mobilePane === 'chat'
+            layout.mobilePane === 'chat'
               ? 'bg-indigo-600/80 text-white'
               : 'text-slate-400 hover:text-slate-200'
           }`}
@@ -1137,69 +218,61 @@ export function App() {
       </div>
 
       <div
-        ref={layoutRef}
+        ref={layout.layoutRef}
         style={
           {
-            '--sidebar-w': `${sidebarWidth}px`,
-            '--chat-w': `${chatWidth}px`,
+            '--sidebar-w': `${layout.sidebarWidth}px`,
+            '--chat-w': `${layout.chatWidth}px`,
           } as CSSProperties
         }
         className="flex-1 flex min-h-0 overflow-hidden"
       >
         <div
           className={`${
-            mobilePane === 'sidebar' ? 'flex w-full' : 'hidden'
-          } ${sidebarOpen ? 'lg:flex lg:w-[var(--sidebar-w)] lg:shrink-0' : 'lg:hidden'} min-h-0`}
+            layout.mobilePane === 'sidebar' ? 'flex w-full' : 'hidden'
+          } ${layout.sidebarOpen ? 'lg:flex lg:w-[var(--sidebar-w)] lg:shrink-0' : 'lg:hidden'} min-h-0`}
         >
           <Sidebar
-            tree={tree}
-            activeNotePath={activeNote?.path ?? null}
-            scopePaths={scopePaths}
-            scopeOnly={scopeOnly}
-            searchQuery={searchQuery}
-            allTags={allTags}
-            ragStats={ragStats}
-            syncing={reindexing}
-            onSearchQueryChange={setSearchQuery}
+            tree={vault.tree}
+            activeNotePath={vault.activeNote?.path ?? null}
+            scopePaths={vault.scopePaths}
+            scopeOnly={vault.scopeOnly}
+            searchQuery={vault.searchQuery}
+            allTags={vault.allTags}
+            ragStats={vault.ragStats}
+            syncing={vault.reindexing}
+            onSearchQueryChange={vault.setSearchQuery}
             onSelectNote={(path) => {
-              void openNote(path, true);
-              setMobilePane('workspace');
+              void vault.openNote(path, true);
+              layout.setMobilePane('workspace');
             }}
-            onToggleScopePath={handleToggleScopePath}
-            onToggleScopeOnly={() => setScopeOnly((v) => !v)}
-            onClearScope={() => {
-              setScopePaths([]);
-              setScopeOnly(false);
-            }}
-            onSyncVault={handleReindex}
-            onDeleteNotes={handleDeleteNotes}
-            onCreateNotebook={handleCreateNotebook}
-            onDeleteNotebook={handleDeleteNotebook}
+            onToggleScopePath={vault.handleToggleScopePath}
+            onToggleScopeOnly={vault.handleToggleScopeOnly}
+            onClearScope={vault.handleClearScope}
+            onSyncVault={vault.handleReindex}
+            onDeleteNotes={vault.handleDeleteNotes}
+            onCreateNotebook={vault.handleCreateNotebook}
+            onDeleteNotebook={vault.handleDeleteNotebook}
           />
         </div>
 
         {/* Sidebar / Next Pane Resizer */}
-        {sidebarOpen && (
+        {layout.sidebarOpen && (
           <div
             role="separator"
             aria-orientation="vertical"
             aria-label="Изменить ширину боковой панели"
-            title="Потяните для изменения ширины (двойной клик — сброс)"
+            title={`Потяните для изменения ширины (двойной клик — сброс на ${DEFAULT_SIDEBAR_WIDTH}px)`}
             onMouseDown={(e) => {
               e.preventDefault();
-              dragStartRef.current = {
-                pane: 'sidebar',
-                startX: e.clientX,
-                startWidth: sidebarWidth,
-              };
-              setDraggingPane('sidebar');
+              layout.startDragging('sidebar', e.clientX);
             }}
-            onDoubleClick={() => setSidebarWidth(DEFAULT_SIDEBAR_WIDTH)}
+            onDoubleClick={layout.resetSidebarWidth}
             className="hidden lg:flex w-1.5 -mx-[3px] relative z-20 shrink-0 cursor-col-resize items-center justify-center group select-none"
           >
             <div
               className={`w-[2px] h-full transition-colors ${
-                draggingPane === 'sidebar'
+                layout.draggingPane === 'sidebar'
                   ? 'bg-indigo-400'
                   : 'bg-transparent group-hover:bg-indigo-400/70'
               }`}
@@ -1207,71 +280,64 @@ export function App() {
           </div>
         )}
 
-        {showWorkspaceCenter && (
+        {layout.showWorkspaceCenter && (
           <>
             <div
               className={`${
-                mobilePane === 'workspace' ? 'flex flex-1' : 'hidden'
+                layout.mobilePane === 'workspace' ? 'flex flex-1' : 'hidden'
               } lg:flex lg:flex-1 min-w-0 min-h-0`}
             >
               <WorkspaceCenter
-                mode={centerMode}
+                mode={vault.centerMode}
                 onModeChange={(m) => {
-                  setCenterMode(m);
-                  if (m === 'graph') void refreshGraph(includeSemantic);
+                  vault.setCenterMode(m);
+                  if (m === 'graph') void vault.refreshGraph(vault.includeSemantic);
                 }}
-                activeNote={activeNote}
-                noteLoading={noteLoading}
-                notes={notes}
-                scopePaths={scopePaths}
-                citedPaths={citedPaths}
-                graphData={graphData}
-                graphLoading={graphLoading}
-                includeSemantic={includeSemantic}
-                onToggleSemantic={handleToggleSemantic}
-                onRefreshGraph={() => void refreshGraph(includeSemantic)}
-                onOpenNote={(path, switchToPreview = true) => void openNote(path, switchToPreview)}
-                onCloseNote={() => closeNote(false)}
-                onSaveNote={handleSaveNote}
+                activeNote={vault.activeNote}
+                noteLoading={vault.noteLoading}
+                notes={vault.notes}
+                scopePaths={vault.scopePaths}
+                citedPaths={chat.citedPaths}
+                graphData={vault.graphData}
+                graphLoading={vault.graphLoading}
+                includeSemantic={vault.includeSemantic}
+                onToggleSemantic={vault.handleToggleSemantic}
+                onRefreshGraph={() => void vault.refreshGraph(vault.includeSemantic)}
+                onOpenNote={(path, switchToPreview = true) => void vault.openNote(path, switchToPreview)}
+                onCloseNote={() => vault.closeNote(false)}
+                onSaveNote={vault.handleSaveNote}
                 onOfferCreateNote={handleOfferCreateNote}
                 onOpenNewNote={() => setNewNoteModal({ open: true, title: '', folder: '' })}
                 onTagClick={(tag) => {
-                  setSearchQuery(/\s/.test(tag) ? `#"${tag}"` : `#${tag}`);
-                  setSidebarOpen(true);
-                  setMobilePane('sidebar');
+                  vault.setSearchQuery(/\s/.test(tag) ? `#"${tag}"` : `#${tag}`);
+                  layout.setSidebarOpen(true);
+                  layout.setMobilePane('sidebar');
                 }}
-                onDirtyChange={(dirty) => {
-                  noteDirtyRef.current = dirty;
-                }}
-                sidebarOpen={sidebarOpen}
-                chatOpen={chatOpen}
-                onOpenSidebar={() => setSidebarOpen(true)}
-                onOpenChat={() => setChatOpen(true)}
+                onDirtyChange={vault.setDirty}
+                sidebarOpen={layout.sidebarOpen}
+                chatOpen={layout.chatOpen}
+                onOpenSidebar={() => layout.setSidebarOpen(true)}
+                onOpenChat={() => layout.setChatOpen(true)}
               />
             </div>
 
             {/* Center / Chat Resizer */}
-            {chatOpen && (
+            {layout.chatOpen && (
               <div
                 role="separator"
                 aria-orientation="vertical"
                 aria-label="Изменить ширину панели чата"
-                title="Потяните для изменения ширины (двойной клик — сброс)"
+                title={`Потяните для изменения ширины (двойной клик — сброс на ${DEFAULT_CHAT_WIDTH}px)`}
                 onMouseDown={(e) => {
                   e.preventDefault();
-                  dragStartRef.current = {
-                    pane: 'chat',
-                    startX: e.clientX,
-                    startWidth: chatWidth,
-                  };
-                  setDraggingPane('chat');
+                  layout.startDragging('chat', e.clientX);
                 }}
-                onDoubleClick={() => setChatWidth(DEFAULT_CHAT_WIDTH)}
+                onDoubleClick={layout.resetChatWidth}
                 className="hidden lg:flex w-1.5 -mx-[3px] relative z-20 shrink-0 cursor-col-resize items-center justify-center group select-none"
               >
                 <div
                   className={`w-[2px] h-full transition-colors ${
-                    draggingPane === 'chat'
+                    layout.draggingPane === 'chat'
                       ? 'bg-indigo-400'
                       : 'bg-transparent group-hover:bg-indigo-400/70'
                   }`}
@@ -1283,78 +349,78 @@ export function App() {
 
         <div
           className={
-            showWorkspaceCenter
+            layout.showWorkspaceCenter
               ? `${
-                  mobilePane === 'chat' ? 'flex w-full' : 'hidden'
-                } ${chatOpen ? 'lg:flex lg:w-[var(--chat-w)] lg:shrink-0' : 'lg:hidden'} min-h-0`
+                  layout.mobilePane === 'chat' ? 'flex w-full' : 'hidden'
+                } ${layout.chatOpen ? 'lg:flex lg:w-[var(--chat-w)] lg:shrink-0' : 'lg:hidden'} min-h-0`
               : `${
-                  mobilePane === 'sidebar' ? 'hidden' : 'flex flex-1'
+                  layout.mobilePane === 'sidebar' ? 'hidden' : 'flex flex-1'
                 } lg:flex lg:flex-1 min-w-0 min-h-0`
           }
         >
           <ChatPanel
-            sessions={sessions}
-            activeSessionId={activeSessionId}
-            messages={messages}
-            isStreaming={isStreaming}
+            sessions={chat.sessions}
+            activeSessionId={chat.activeSessionId}
+            messages={chat.messages}
+            isStreaming={chat.isStreaming}
             provider={provider}
-            specialization={specialization}
-            allSkills={allSkills}
-            pinnedSkills={pinnedSkills}
-            enableWeb={enableWeb}
-            activeNotePath={activeNote?.path ?? null}
-            activeNotebook={activeNotebook}
-            notes={notes}
-            folders={folderNames}
-            expanded={!showWorkspaceCenter}
+            specialization={chat.specialization}
+            allSkills={chat.allSkills}
+            pinnedSkills={chat.pinnedSkills}
+            enableWeb={chat.enableWeb}
+            activeNotePath={vault.activeNote?.path ?? null}
+            activeNotebook={vault.activeNotebook}
+            notes={vault.notes}
+            folders={vault.folderNames}
+            expanded={!layout.showWorkspaceCenter}
             onUpdateProvider={handleUpdateProvider}
-            onSelectSession={(id) => void handleSelectSession(id)}
-            onCreateSession={() => void handleCreateSession()}
-            onUpdateSession={handleUpdateSession}
-            onDeleteSession={(id) => void handleDeleteSession(id)}
-            onTogglePinSkill={handleTogglePinSkill}
-            onClearPinnedSkills={() => setPinnedSkills([])}
+            onSelectSession={(id) => void chat.handleSelectSession(id)}
+            onCreateSession={() => void chat.handleCreateSession()}
+            onUpdateSession={chat.handleUpdateSession}
+            onDeleteSession={(id) => void chat.handleDeleteSession(id)}
+            onTogglePinSkill={chat.handleTogglePinSkill}
+            onClearPinnedSkills={chat.clearPinnedSkills}
             onCreateRole={() => setRoleModal({ open: true, role: null })}
             onEditRole={(role) => setRoleModal({ open: true, role })}
-            onToggleWeb={() => setEnableWeb((v) => !v)}
-            onSendMessage={handleSendMessage}
-            onStopStreaming={handleStopStreaming}
+            onToggleWeb={chat.toggleWeb}
+            onSendMessage={chat.handleSendMessage}
+            onStopStreaming={chat.handleStopStreaming}
             onOpenNote={(path) => {
-              void openNote(path, true);
-              setMobilePane('workspace');
+              void vault.openNote(path, true);
+              layout.setMobilePane('workspace');
             }}
             onWikilinkClick={(target, resolved) => {
               handleChatWikilinkClick(target, resolved);
-              setMobilePane('workspace');
+              layout.setMobilePane('workspace');
             }}
-            onSaveToNote={handleSaveThoughtToNote}
+            onSaveToNote={vault.handleSaveThoughtToNote}
           />
         </div>
       </div>
 
       <ImportModal
         open={importOpen}
-        folders={folderNames}
+        folders={vault.folderNames}
         onClose={() => setImportOpen(false)}
-        onImport={handleImportChat}
+        onImport={vault.handleImportChat}
       />
 
       <NewNoteModal
         open={newNoteModal.open}
         initialTitle={newNoteModal.title}
         initialFolder={newNoteModal.folder}
-        folders={folderNames}
+        folders={vault.folderNames}
         onClose={() => setNewNoteModal((prev) => ({ ...prev, open: false }))}
-        onCreate={handleCreateNote}
+        onCreate={vault.handleCreateNote}
       />
 
       <RoleModal
         open={roleModal.open}
         role={roleModal.role}
-        folders={folderNames}
+        folders={vault.folderNames}
         onClose={() => setRoleModal({ open: false, role: null })}
-        onSave={handleSaveRole}
-        onDelete={handleDeleteRole}
+        onSave={chat.handleSaveRole}
+        onDelete={chat.handleDeleteRole}
       />
 
       {toastError && (
