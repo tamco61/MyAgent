@@ -42,6 +42,7 @@ interface WorkspaceCenterProps {
   onSaveNote: (path: string, content: string) => Promise<void>;
   onOfferCreateNote: (target: string) => void;
   onOpenNewNote: () => void;
+  onTagClick: (tag: string) => void;
 }
 
 export function WorkspaceCenter({
@@ -61,6 +62,7 @@ export function WorkspaceCenter({
   onSaveNote,
   onOfferCreateNote,
   onOpenNewNote,
+  onTagClick,
 }: WorkspaceCenterProps) {
   const [draftContent, setDraftContent] = useState('');
   const [saving, setSaving] = useState(false);
@@ -157,12 +159,15 @@ export function WorkspaceCenter({
               {activeNote.tags.length > 0 && (
                 <div className="hidden 2xl:flex items-center gap-1 shrink-0">
                   {activeNote.tags.slice(0, 3).map((tag) => (
-                    <span
+                    <button
                       key={tag}
-                      className="text-[10px] px-1.5 py-0.5 rounded-full bg-slate-800/90 text-slate-300 border border-slate-700/70 shrink-0"
+                      type="button"
+                      onClick={() => onTagClick(tag)}
+                      title={`Искать заметки с тегом #${tag}`}
+                      className="text-[10px] px-1.5 py-0.5 rounded-full bg-slate-800/90 hover:bg-indigo-500/20 text-slate-300 hover:text-indigo-200 border border-slate-700/70 hover:border-indigo-400/40 transition cursor-pointer shrink-0"
                     >
                       #{tag}
-                    </span>
+                    </button>
                   ))}
                   {activeNote.tags.length > 3 && (
                     <span className="text-[10px] text-slate-500">
@@ -358,12 +363,15 @@ export function WorkspaceCenter({
               <div className="border-b border-slate-800/80 pb-3 flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-1.5">
                   {activeNote.tags.map((tag) => (
-                    <span
+                    <button
                       key={tag}
-                      className="text-[11px] px-2 py-0.5 rounded-full bg-slate-800/80 text-slate-300 border border-slate-700/70"
+                      type="button"
+                      onClick={() => onTagClick(tag)}
+                      title={`Искать заметки с тегом #${tag}`}
+                      className="text-[11px] px-2 py-0.5 rounded-full bg-slate-800/80 hover:bg-indigo-500/20 text-slate-300 hover:text-indigo-200 border border-slate-700/70 hover:border-indigo-400/40 transition cursor-pointer"
                     >
                       #{tag}
-                    </span>
+                    </button>
                   ))}
                   {activeNote.path.endsWith('_context.md') && (
                     <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/35">

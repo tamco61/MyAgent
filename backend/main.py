@@ -62,6 +62,12 @@ class SpecializationPreviewRequest(BaseModel):
 class CreateSessionRequest(BaseModel):
     title: str = "Новый диалог"
     active_notes: list[str] = Field(default_factory=list)
+    notebook: str = ""
+
+
+class UpdateSessionRequest(BaseModel):
+    title: str | None = None
+    notebook: str | None = None
 
 
 class ChatStreamRequest(BaseModel):
@@ -341,12 +347,27 @@ def create_app(custom_settings: Settings | None = None, start_mcp: bool = True) 
     # --- Chat Sessions & Streaming ReAct Agent ---
 
     @app.get("/api/sessions")
-    def list_sessions() -> dict[str, Any]:
-        return {"sessions": svc.rag.list_sessions()}
+    def list_sessions(notebook: str | None = None) -> dict[str, Any]:
+        return {"sessions": svc.rag.list_sessions(notebook=notebook)}
 
     @app.post("/api/sessions")
     def create_session(req: CreateSessionRequest) -> dict[str, Any]:
-        return svc.rag.create_session(title=req.title, active_notes=req.active_notes)
+        return svc.rag.create_session(
+            title=req.title,
+            active_notes=req.active_notes,
+            notebook=req.notebook,
+        )
+
+    @app.patch("/api/sessions/{session_id}")
+    def update_session(session_id: str, req: UpdateSessionRequest) -> dict[str, Any]:
+        updated = svc.rag.update_session(
+            session_id=session_id,
+            title=req.title,
+            notebook=req.notebook,
+        )
+        if not updated:
+            raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
+        return updated
 
     @app.get("/api/sessions/{session_id}")
     def get_session(session_id: str) -> dict[str, Any]:

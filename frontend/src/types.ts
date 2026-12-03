@@ -133,6 +133,8 @@ export interface RagHit {
   semantic_sim: number;
   in_scope: boolean;
   fts_match?: boolean;
+  tags?: string[];
+  tag_match?: boolean;
 }
 
 export interface SkillDef {
@@ -167,6 +169,7 @@ export interface ChatSession {
   created_at: number;
   updated_at: number;
   active_notes: string[];
+  notebook?: string;
   message_count?: number;
 }
 

@@ -58,7 +58,7 @@ def list_notes(
 
 @mcp.tool()
 def search_vault(
-    query: Annotated[str, "Search query in Russian or English"],
+    query: Annotated[str, "Search query in Russian/English; supports #tag and '#tag query' filtering"],
     scope_paths: Annotated[list[str], "Optional list of note paths to prioritize or restrict"] = [],
     scope_only: Annotated[bool, "If true, restrict results strictly to scope_paths"] = False,
     top_k: Annotated[int, "Maximum number of chunks to return (1-12)"] = 6,

@@ -183,14 +183,31 @@ export async function previewSpecialization(payload: {
   });
 }
 
-export async function listSessions(): Promise<{ sessions: ChatSession[] }> {
-  return requestJson<{ sessions: ChatSession[] }>('/api/sessions');
+export async function listSessions(notebook?: string): Promise<{ sessions: ChatSession[] }> {
+  const qs = new URLSearchParams();
+  if (notebook !== undefined) qs.set('notebook', notebook);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return requestJson<{ sessions: ChatSession[] }>(`/api/sessions${suffix}`);
 }
 
-export async function createSession(title = 'Новый диалог', activeNotes: string[] = []): Promise<ChatSession> {
+export async function createSession(
+  title = 'Новый диалог',
+  activeNotes: string[] = [],
+  notebook = ''
+): Promise<ChatSession> {
   return requestJson<ChatSession>('/api/sessions', {
     method: 'POST',
-    body: JSON.stringify({ title, active_notes: activeNotes }),
+    body: JSON.stringify({ title, active_notes: activeNotes, notebook }),
+  });
+}
+
+export async function updateSession(
+  sessionId: string,
+  payload: { title?: string; notebook?: string }
+): Promise<ChatSession> {
+  return requestJson<ChatSession>(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
   });
 }
 

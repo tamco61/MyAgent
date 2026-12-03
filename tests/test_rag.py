@@ -61,15 +61,51 @@ def test_rag_sync_and_hybrid_search(tmp_path: Path) -> None:
 
 def test_chat_session_persistence(tmp_path: Path) -> None:
     rag = RagEngine(tmp_path / "data" / "brain.db", LocalEmbedder(provider="hash"))
-    sess = rag.create_session(title="Initial", active_notes=["Robotics/Motors.md"])
+    sess = rag.create_session(title="Initial", active_notes=["Robotics/Motors.md"], notebook="Robotics")
     rag.append_message(sess["id"], "user", "Explain cycloidal reducers vs harmonic drives")
     rag.append_message(sess["id"], "assistant", "Cycloidal drives handle shock loads better.")
+    other = rag.create_session(title="General chat", notebook="")
 
     sessions = rag.list_sessions()
-    assert sessions[0]["id"] == sess["id"]
-    assert "Explain cycloidal" in sessions[0]["title"]
+    assert len(sessions) == 2
+    robo_only = rag.list_sessions(notebook="Robotics")
+    assert len(robo_only) == 1
+    assert robo_only[0]["id"] == sess["id"]
+    assert robo_only[0]["notebook"] == "Robotics"
+    assert "Explain cycloidal" in robo_only[0]["title"]
     msgs = rag.get_session_messages(sess["id"])
     assert len(msgs) == 2
+
+    updated = rag.update_session(other["id"], title="Macro Thread", notebook="Economics")
+    assert updated is not None
+    assert updated["title"] == "Macro Thread"
+    assert updated["notebook"] == "Economics"
+
+
+def test_legacy_chat_sessions_migrates_notebook_column(tmp_path: Path) -> None:
+    import sqlite3
+
+    db_path = tmp_path / "legacy.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE chat_sessions (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                active_notes_json TEXT NOT NULL DEFAULT '[]'
+            );
+            INSERT INTO chat_sessions(id, title, created_at, updated_at, active_notes_json)
+            VALUES ('old1', 'Legacy Chat', 1.0, 1.0, '[]');
+            """
+        )
+
+    rag = RagEngine(db_path, LocalEmbedder(provider="hash"))
+    sessions = rag.list_sessions()
+    assert len(sessions) == 1
+    assert sessions[0]["id"] == "old1"
+    assert sessions[0]["notebook"] == ""
 
 
 def test_chunk_markdown_overlap_preserves_word_boundaries() -> None:
@@ -119,3 +155,44 @@ def test_rag_russian_inflection_and_unrelated_cutoff(tmp_path: Path) -> None:
     # Unrelated query should return empty instead of weak noise
     unrelated = rag.search("квантовая гравитация", top_k=5)
     assert unrelated == []
+
+
+def test_rag_hashtag_search_and_combined_filtering(tmp_path: Path) -> None:
+    vault = VaultManager(tmp_path / "vault")
+    vault.write_note(
+        "Finance/Gold.md",
+        "---\ntags: [финансы, золото]\n---\n\n# Золото\n\nБреттон-Вудс и резервы.",
+    )
+    vault.write_note(
+        "Finance/Fiat.md",
+        "---\ntags: [финансы]\n---\n\n# Фиат\n\nИнфляция и долговая нагрузка.",
+    )
+    vault.write_note(
+        "Tech/Sensors.md",
+        "# Сенсоры\n\nЛидары и инерциальные датчики #робототехника.",
+    )
+
+    rag = RagEngine(tmp_path / "data" / "brain.db", LocalEmbedder(provider="hash"))
+    rag.sync_vault(vault)
+
+    # Exact & prefix tag search
+    by_tag = rag.search("#финансы", top_k=5)
+    assert {h["note_path"] for h in by_tag} == {"Finance/Gold.md", "Finance/Fiat.md"}
+    assert all(h["tag_match"] is True for h in by_tag)
+
+    by_prefix = rag.search("#финанс", top_k=5)
+    assert {h["note_path"] for h in by_prefix} == {"Finance/Gold.md", "Finance/Fiat.md"}
+
+    # Inline body hashtag
+    by_inline = rag.search("#робототехника", top_k=5)
+    assert [h["note_path"] for h in by_inline] == ["Tech/Sensors.md"]
+
+    # Multi-tag AND filter
+    multi = rag.search("#финансы #золото", top_k=5)
+    assert [h["note_path"] for h in multi] == ["Finance/Gold.md"]
+
+    # Combined #tag + text query
+    combined = rag.search("#финансы инфляция", top_k=5)
+    assert combined
+    assert combined[0]["note_path"] == "Finance/Fiat.md"
+    assert all("финансы" in h["tags"] for h in combined)

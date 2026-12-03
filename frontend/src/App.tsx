@@ -20,6 +20,7 @@ import {
   reindexRag,
   streamChatTurn,
   updateProvider,
+  updateSession,
   writeNote,
 } from './api';
 import { ChatPanel } from './components/ChatPanel';
@@ -83,6 +84,7 @@ export function App() {
 
   const [scopePaths, setScopePaths] = useState<string[]>([]);
   const [scopeOnly, setScopeOnly] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
 
   const [graphData, setGraphData] = useState<GraphData | null>(null);
   const [graphLoading, setGraphLoading] = useState(false);
@@ -403,15 +405,33 @@ export function App() {
     }
   };
 
+  const activeNotebook = activeNote?.path.includes('/') ? activeNote.path.split('/')[0] : '';
+
   const handleCreateSession = async () => {
     if (isStreaming) return;
     try {
-      const created = await createSession('Новый диалог', scopePaths);
+      const created = await createSession(
+        'Новый диалог',
+        activeNote ? [activeNote.path] : [],
+        activeNotebook
+      );
       setSessions((prev) => [created, ...prev]);
       setActiveSessionId(created.id);
       setMessages([]);
     } catch (err) {
       showError(err, 'Не удалось создать диалог');
+    }
+  };
+
+  const handleUpdateSession = async (
+    sessionId: string,
+    payload: { title?: string; notebook?: string }
+  ) => {
+    try {
+      const updated = await updateSession(sessionId, payload);
+      setSessions((prev) => prev.map((s) => (s.id === sessionId ? updated : s)));
+    } catch (err) {
+      showError(err, 'Не удалось обновить диалог');
     }
   };
 
@@ -426,7 +446,11 @@ export function App() {
         const hist = await getSessionMessages(remaining[0].id);
         setMessages(normalizeStoredMessages(hist.messages));
       } else {
-        const created = await createSession('Новый диалог', scopePaths);
+        const created = await createSession(
+          'Новый диалог',
+          activeNote ? [activeNote.path] : [],
+          activeNotebook
+        );
         setSessions([created]);
         setActiveSessionId(created.id);
         setMessages([]);
@@ -464,7 +488,11 @@ export function App() {
 
     let sessionId = activeSessionId;
     if (!sessionId) {
-      const created = await createSession('Новый диалог', scopePaths);
+      const created = await createSession(
+        'Новый диалог',
+        activeNote ? [activeNote.path] : [],
+        activeNotebook
+      );
       sessionId = created.id;
       setSessions((prev) => [created, ...prev]);
       setActiveSessionId(sessionId);
@@ -682,6 +710,19 @@ export function App() {
 
   const folderNames = useMemo(() => collectFolderNames(tree), [tree]);
 
+  const allTags = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const n of notes) {
+      for (const t of n.tags) {
+        const clean = t.trim();
+        if (clean) counts.set(clean, (counts.get(clean) ?? 0) + 1);
+      }
+    }
+    return Array.from(counts.entries())
+      .map(([tag, count]) => ({ tag, count }))
+      .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag));
+  }, [notes]);
+
   // Cited paths across active session messages (for GraphView glow highlight)
   const citedPaths = useMemo(() => {
     const out: string[] = [];
@@ -744,8 +785,11 @@ export function App() {
             activeNotePath={activeNote?.path ?? null}
             scopePaths={scopePaths}
             scopeOnly={scopeOnly}
+            searchQuery={searchQuery}
+            allTags={allTags}
             ragStats={ragStats}
             syncing={reindexing}
+            onSearchQueryChange={setSearchQuery}
             onSelectNote={(path) => {
               void openNote(path, true);
               setMobilePane('workspace');
@@ -784,6 +828,10 @@ export function App() {
             onSaveNote={handleSaveNote}
             onOfferCreateNote={handleOfferCreateNote}
             onOpenNewNote={() => setNewNoteModal({ open: true, title: '', folder: '' })}
+            onTagClick={(tag) => {
+              setSearchQuery(`#${tag}`);
+              setMobilePane('sidebar');
+            }}
           />
         </div>
 
@@ -799,11 +847,13 @@ export function App() {
             pinnedSkills={pinnedSkills}
             enableWeb={enableWeb}
             activeNotePath={activeNote?.path ?? null}
+            activeNotebook={activeNotebook}
             notes={notes}
             folders={folderNames}
             onUpdateProvider={handleUpdateProvider}
             onSelectSession={(id) => void handleSelectSession(id)}
             onCreateSession={() => void handleCreateSession()}
+            onUpdateSession={handleUpdateSession}
             onDeleteSession={(id) => void handleDeleteSession(id)}
             onTogglePinSkill={handleTogglePinSkill}
             onToggleWeb={() => setEnableWeb((v) => !v)}

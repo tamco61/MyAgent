@@ -20,6 +20,7 @@ from backend.vault import VaultManager, extract_tags, extract_title, parse_front
 
 HEADING_RE = re.compile(r"^(#{1,4})\s+(.+)$")
 TOKEN_RE = re.compile(r"[A-Za-zА-Яа-яЁё0-9_]{2,}", re.UNICODE)
+TAG_QUERY_RE = re.compile(r"(?:^|\s)#([A-Za-zА-Яа-яЁё0-9_/-]+)", re.UNICODE)
 CYRILLIC_TOKEN_RE = re.compile(r"^[а-яё]+$")
 RU_INFLECTION_ENDINGS = frozenset("аеёийоуыьэюя")
 
@@ -332,7 +333,8 @@ class RagEngine:
                     title TEXT NOT NULL,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL,
-                    active_notes_json TEXT NOT NULL DEFAULT '[]'
+                    active_notes_json TEXT NOT NULL DEFAULT '[]',
+                    notebook TEXT NOT NULL DEFAULT ''
                 );
 
                 CREATE TABLE IF NOT EXISTS chat_messages (
@@ -348,6 +350,9 @@ class RagEngine:
                 CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages(session_id, id);
                 """
             )
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(chat_sessions)").fetchall()}
+            if "notebook" not in cols:
+                conn.execute("ALTER TABLE chat_sessions ADD COLUMN notebook TEXT NOT NULL DEFAULT ''")
 
     def _get_meta(self, conn: sqlite3.Connection, key: str) -> str | None:
         row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
@@ -523,7 +528,7 @@ class RagEngine:
         scope_paths: list[str] | None = None,
         scope_only: bool = False,
     ) -> list[dict[str, Any]]:
-        """Hybrid vector cosine + SQLite FTS5 BM25 search merged with RRF."""
+        """Hybrid vector cosine + SQLite FTS5 BM25 + #hashtag search merged with RRF."""
         clean_query = query.strip()
         if not clean_query:
             return []
@@ -536,12 +541,27 @@ class RagEngine:
                     return True
             return False
 
-        query_vec = self.embedder.embed_query(clean_query)
+        required_tags = list(
+            dict.fromkeys(m.group(1).strip().lower() for m in TAG_QUERY_RE.finditer(clean_query) if m.group(1).strip())
+        )
+        text_query = TAG_QUERY_RE.sub(" ", clean_query).strip()
+
+        def _parse_tags(raw_json: str | None) -> list[str]:
+            try:
+                parsed = json.loads(raw_json or "[]")
+                return [str(t).strip() for t in parsed if str(t).strip()] if isinstance(parsed, list) else []
+            except Exception:
+                return []
+
+        def _matches_required_tags(note_tags: list[str]) -> bool:
+            low = [t.lower() for t in note_tags]
+            return all(any(nt == rt or nt.startswith(rt) for nt in low) for rt in required_tags)
 
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT c.id, c.note_path, c.chunk_index, c.heading, c.text, c.embedding, n.title
+                SELECT c.id, c.note_path, c.chunk_index, c.heading, c.text, c.embedding,
+                       n.title, n.tags_json, n.updated_at
                 FROM chunks c
                 JOIN notes n ON n.path = c.note_path
                 """
@@ -549,8 +569,56 @@ class RagEngine:
             if scope_only and scope_list:
                 rows = [r for r in rows if _matches_scope(r["note_path"])]
 
+            row_tags_by_cid: dict[int, list[str]] = {}
+            if required_tags:
+                filtered_rows = []
+                for r in rows:
+                    ntags = _parse_tags(r["tags_json"])
+                    if _matches_required_tags(ntags):
+                        filtered_rows.append(r)
+                        row_tags_by_cid[int(r["id"])] = ntags
+                rows = filtered_rows
+            else:
+                for r in rows:
+                    row_tags_by_cid[int(r["id"])] = _parse_tags(r["tags_json"])
+
             if not rows:
                 return []
+
+            # Pure #hashtag search (no extra text query): return one representative chunk per matching note
+            if required_tags and not text_query:
+                best_by_note: dict[str, Any] = {}
+                for r in rows:
+                    path = r["note_path"]
+                    prev = best_by_note.get(path)
+                    if prev is None or int(r["chunk_index"]) < int(prev["chunk_index"]):
+                        best_by_note[path] = r
+
+                ordered_rows = sorted(
+                    best_by_note.values(),
+                    key=lambda r: (1 if _matches_scope(r["note_path"]) else 0, float(r["updated_at"] or 0.0)),
+                    reverse=True,
+                )[:top_k]
+                return [
+                    {
+                        "id": int(r["id"]),
+                        "note_path": r["note_path"],
+                        "title": r["title"],
+                        "chunk_index": int(r["chunk_index"]),
+                        "heading": r["heading"],
+                        "text": r["text"],
+                        "tags": row_tags_by_cid.get(int(r["id"]), []),
+                        "score": 1.0,
+                        "semantic_sim": 1.0,
+                        "in_scope": _matches_scope(r["note_path"]),
+                        "fts_match": True,
+                        "tag_match": True,
+                    }
+                    for r in ordered_rows
+                ]
+
+            effective_query = text_query or clean_query
+            query_vec = self.embedder.embed_query(effective_query)
 
             chunk_by_id: dict[int, dict[str, Any]] = {}
             vecs: list[np.ndarray] = []
@@ -569,6 +637,7 @@ class RagEngine:
                     "chunk_index": int(r["chunk_index"]),
                     "heading": r["heading"],
                     "text": r["text"],
+                    "tags": row_tags_by_cid.get(cid, []),
                 }
 
             if not vecs:
@@ -579,7 +648,7 @@ class RagEngine:
             vec_order = np.argsort(-sims)[: max(top_k * 3, 20)]
 
             # FTS5 keyword search (OR query over tokens + Russian prefix/stem expansion)
-            tokens = TOKEN_RE.findall(clean_query.lower())
+            tokens = TOKEN_RE.findall(effective_query.lower())
             fts_ranked_ids: list[int] = []
             if tokens:
                 fts_terms: list[str] = []
@@ -604,6 +673,19 @@ class RagEngine:
                     fts_ranked_ids = []
 
             fts_set = set(fts_ranked_ids)
+            tag_matched_cids: set[int] = set()
+            if required_tags:
+                tag_matched_cids.update(chunk_by_id.keys())
+            elif tokens:
+                for cid, item in chunk_by_id.items():
+                    low_tags = [t.lower() for t in item["tags"]]
+                    if any(
+                        nt == tok or (len(tok) >= 4 and nt.startswith(tok))
+                        for nt in low_tags
+                        for tok in tokens[:10]
+                    ):
+                        tag_matched_cids.add(cid)
+
             min_vec_sim = 0.38 if self.embedder.active_backend == "fastembed" else 0.15
 
             scores: dict[int, float] = {}
@@ -611,11 +693,15 @@ class RagEngine:
             for rank_idx, arr_idx in enumerate(vec_order):
                 cid = ids[int(arr_idx)]
                 sim_val = float(sims[int(arr_idx)])
-                if sim_val >= min_vec_sim or cid in fts_set:
+                if sim_val >= min_vec_sim or cid in fts_set or cid in tag_matched_cids:
                     scores[cid] = scores.get(cid, 0.0) + 1.0 / (60.0 + rank_idx + 1)
 
             for rank_idx, cid in enumerate(fts_ranked_ids):
                 scores[cid] = scores.get(cid, 0.0) + 1.15 / (60.0 + rank_idx + 1)
+
+            if not required_tags:
+                for cid in tag_matched_cids:
+                    scores[cid] = scores.get(cid, 0.0) + 1.15 / 61.0
 
             # Soft focus boost if specific notes/folders are checked in sidebar (when not strict scope_only)
             if scope_list and not scope_only:
@@ -631,6 +717,7 @@ class RagEngine:
                 item["semantic_sim"] = round(vec_sims_map.get(cid, 0.0), 4)
                 item["in_scope"] = _matches_scope(item["note_path"])
                 item["fts_match"] = cid in fts_set
+                item["tag_match"] = cid in tag_matched_cids
                 results.append(item)
             return results
 
@@ -699,17 +786,23 @@ class RagEngine:
 
     # --- Persistent Chat Sessions ---
 
-    def create_session(self, title: str = "Новый диалог", active_notes: list[str] | None = None) -> dict[str, Any]:
+    def create_session(
+        self,
+        title: str = "Новый диалог",
+        active_notes: list[str] | None = None,
+        notebook: str = "",
+    ) -> dict[str, Any]:
         sid = str(uuid.uuid4())[:12]
         now = time.time()
         notes_json = json.dumps(active_notes or [], ensure_ascii=False)
+        nb = notebook.strip().strip("/").replace("\\", "/")
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO chat_sessions(id, title, created_at, updated_at, active_notes_json)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO chat_sessions(id, title, created_at, updated_at, active_notes_json, notebook)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (sid, title, now, now, notes_json),
+                (sid, title, now, now, notes_json, nb),
             )
         return {
             "id": sid,
@@ -717,20 +810,36 @@ class RagEngine:
             "created_at": now,
             "updated_at": now,
             "active_notes": active_notes or [],
+            "notebook": nb,
+            "message_count": 0,
         }
 
-    def list_sessions(self, limit: int = 30) -> list[dict[str, Any]]:
+    def list_sessions(self, limit: int = 50, notebook: str | None = None) -> list[dict[str, Any]]:
         with self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT s.id, s.title, s.created_at, s.updated_at, s.active_notes_json,
-                       (SELECT COUNT(*) FROM chat_messages m WHERE m.session_id = s.id) AS message_count
-                FROM chat_sessions s
-                ORDER BY s.updated_at DESC
-                LIMIT ?
-                """,
-                (limit,),
-            ).fetchall()
+            if notebook is not None:
+                nb = notebook.strip().strip("/").replace("\\", "/")
+                rows = conn.execute(
+                    """
+                    SELECT s.id, s.title, s.created_at, s.updated_at, s.active_notes_json, s.notebook,
+                           (SELECT COUNT(*) FROM chat_messages m WHERE m.session_id = s.id) AS message_count
+                    FROM chat_sessions s
+                    WHERE s.notebook = ?
+                    ORDER BY s.updated_at DESC
+                    LIMIT ?
+                    """,
+                    (nb, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT s.id, s.title, s.created_at, s.updated_at, s.active_notes_json, s.notebook,
+                           (SELECT COUNT(*) FROM chat_messages m WHERE m.session_id = s.id) AS message_count
+                    FROM chat_sessions s
+                    ORDER BY s.updated_at DESC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
         return [
             {
                 "id": r["id"],
@@ -738,10 +847,51 @@ class RagEngine:
                 "created_at": r["created_at"],
                 "updated_at": r["updated_at"],
                 "active_notes": json.loads(r["active_notes_json"] or "[]"),
+                "notebook": r["notebook"] or "",
                 "message_count": int(r["message_count"]),
             }
             for r in rows
         ]
+
+    def update_session(
+        self,
+        session_id: str,
+        title: str | None = None,
+        notebook: str | None = None,
+    ) -> dict[str, Any] | None:
+        now = time.time()
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT s.id, s.title, s.created_at, s.updated_at, s.active_notes_json, s.notebook,
+                       (SELECT COUNT(*) FROM chat_messages m WHERE m.session_id = s.id) AS message_count
+                FROM chat_sessions s
+                WHERE s.id = ?
+                """,
+                (session_id,),
+            ).fetchone()
+            if not row:
+                return None
+
+            new_title = title.strip() if (title is not None and title.strip()) else row["title"]
+            new_nb = (
+                notebook.strip().strip("/").replace("\\", "/")
+                if notebook is not None
+                else (row["notebook"] or "")
+            )
+            conn.execute(
+                "UPDATE chat_sessions SET title = ?, notebook = ?, updated_at = ? WHERE id = ?",
+                (new_title, new_nb, now, session_id),
+            )
+        return {
+            "id": row["id"],
+            "title": new_title,
+            "created_at": row["created_at"],
+            "updated_at": now,
+            "active_notes": json.loads(row["active_notes_json"] or "[]"),
+            "notebook": new_nb,
+            "message_count": int(row["message_count"]),
+        }
 
     def get_session_messages(self, session_id: str) -> list[dict[str, Any]]:
         with self._connect() as conn:

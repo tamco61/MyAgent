@@ -28,8 +28,11 @@ interface SidebarProps {
   activeNotePath: string | null;
   scopePaths: string[];
   scopeOnly: boolean;
+  searchQuery: string;
+  allTags: Array<{ tag: string; count: number }>;
   ragStats: RagStats | null;
   syncing: boolean;
+  onSearchQueryChange: (q: string) => void;
   onSelectNote: (path: string) => void;
   onToggleScopePath: (path: string) => void;
   onToggleScopeOnly: () => void;
@@ -133,8 +136,11 @@ export function Sidebar({
   activeNotePath,
   scopePaths,
   scopeOnly,
+  searchQuery,
+  allTags,
   ragStats,
   syncing,
+  onSearchQueryChange,
   onSelectNote,
   onToggleScopePath,
   onToggleScopeOnly,
@@ -144,7 +150,6 @@ export function Sidebar({
   onCreateNotebook,
   onDeleteNotebook,
 }: SidebarProps) {
-  const [query, setQuery] = useState('');
   const [hits, setHits] = useState<RagHit[]>([]);
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
@@ -163,8 +168,8 @@ export function Sidebar({
   }, [scopePaths.length]);
 
   useEffect(() => {
-    const q = query.trim();
-    if (!q) {
+    const q = searchQuery.trim();
+    if (!q || q === '#') {
       setHits([]);
       setSearching(false);
       setSearchError(null);
@@ -198,7 +203,7 @@ export function Sidebar({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [query, scopePaths, scopeOnly]);
+  }, [searchQuery, scopePaths, scopeOnly]);
 
   const toggleFolder = (path: string) => {
     setCollapsed((prev) => ({ ...prev, [path]: !prev[path] }));
@@ -432,23 +437,56 @@ export function Sidebar({
     );
   };
 
+  const tagTriggerMatch = searchQuery.match(/(?:^|\s)#([A-Za-zА-Яа-яЁё0-9_/-]*)$/u);
+  const tagSuggestions = (() => {
+    if (!tagTriggerMatch) return [];
+    const prefix = tagTriggerMatch[1].toLowerCase();
+    const exactOrStarts = allTags.filter((t) =>
+      prefix ? t.tag.toLowerCase().startsWith(prefix) : true
+    );
+    const contains = prefix
+      ? allTags.filter(
+          (t) => !t.tag.toLowerCase().startsWith(prefix) && t.tag.toLowerCase().includes(prefix)
+        )
+      : [];
+    const combined = [...exactOrStarts, ...contains];
+    // Hide suggestion bar if user already typed an exact complete tag
+    if (
+      prefix &&
+      combined.length === 1 &&
+      combined[0].tag.toLowerCase() === prefix
+    ) {
+      return [];
+    }
+    return combined.slice(0, 8);
+  })();
+
+  const applySuggestedTag = (tag: string) => {
+    const next = searchQuery.replace(/#([A-Za-zА-Яа-яЁё0-9_/-]*)$/u, `#${tag}`);
+    onSearchQueryChange(next);
+  };
+
+  const activeQueryTagPrefixes = Array.from(
+    searchQuery.toLowerCase().matchAll(/(?:^|\s)#([A-Za-zА-Яа-яЁё0-9_/-]+)/gu)
+  ).map((m) => m[1]);
+
   return (
     <aside className="w-full lg:w-[244px] xl:w-[272px] shrink-0 border-r border-slate-800/90 bg-[#0d1119] flex flex-col min-h-0 flex-1 lg:flex-none select-none">
       {/* Instant RAG / Vault Search */}
-      <div className="p-2.5 border-b border-slate-800/80">
+      <div className="p-2.5 border-b border-slate-800/80 space-y-2">
         <div className="relative">
           <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
             type="text"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Поиск по Vault (RAG)..."
+            value={searchQuery}
+            onChange={(e) => onSearchQueryChange(e.target.value)}
+            placeholder="Поиск по Vault или #тег..."
             className="w-full pl-8 pr-7 py-1.5 rounded-lg bg-[#090c12] border border-slate-800 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500/70 transition"
           />
-          {query && (
+          {searchQuery && (
             <button
               type="button"
-              onClick={() => setQuery('')}
+              onClick={() => onSearchQueryChange('')}
               className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-200 cursor-pointer"
               title="Очистить поиск"
             >
@@ -456,6 +494,22 @@ export function Sidebar({
             </button>
           )}
         </div>
+
+        {tagSuggestions.length > 0 && (
+          <div className="flex flex-wrap gap-1">
+            {tagSuggestions.map((item) => (
+              <button
+                key={item.tag}
+                type="button"
+                onClick={() => applySuggestedTag(item.tag)}
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-indigo-500/12 hover:bg-indigo-500/25 border border-indigo-400/25 text-[10px] text-indigo-200 transition cursor-pointer"
+              >
+                <span>#{item.tag}</span>
+                <span className="text-[9px] text-indigo-300/70 tabular-nums">{item.count}</span>
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Active Context Focus Bar */}
@@ -554,10 +608,10 @@ export function Sidebar({
 
       {/* Search Results OR Collapsible Vault Tree */}
       <div className="flex-1 overflow-y-auto p-2 space-y-1">
-        {query.trim() ? (
+        {searchQuery.trim() && searchQuery.trim() !== '#' ? (
           <div className="flex flex-col gap-1.5">
             <div className="flex items-center justify-between px-1 text-[10px] uppercase tracking-wider text-slate-500">
-              <span>Результаты RAG</span>
+              <span>{searchQuery.includes('#') ? 'Поиск по тегам и RAG' : 'Результаты RAG'}</span>
               {searching && <Loader2 className="w-3 h-3 animate-spin text-indigo-400" />}
             </div>
 
@@ -569,7 +623,7 @@ export function Sidebar({
 
             {!searching && hits.length === 0 && !searchError && (
               <div className="text-xs text-slate-500 px-2 py-4 text-center">
-                Ничего не найдено по запросу «{query}»
+                Ничего не найдено по запросу «{searchQuery}»
               </div>
             )}
 
@@ -584,7 +638,9 @@ export function Sidebar({
               if (displayHeading.toLowerCase() === titleTrim.toLowerCase()) {
                 displayHeading = '';
               }
-              const snippet = buildSnippet(hit.text, query);
+              const textOnlyQuery = searchQuery.replace(/(?:^|\s)#[A-Za-zА-Яа-яЁё0-9_/-]+/gu, ' ').trim();
+              const snippet = buildSnippet(hit.text, textOnlyQuery || searchQuery);
+              const showHitTags = Boolean(hit.tags?.length) && searchQuery.includes('#');
               return (
                 <button
                   key={`${hit.id}-${hit.note_path}`}
@@ -615,6 +671,27 @@ export function Sidebar({
                   <p className="text-[11px] text-slate-400 line-clamp-2 leading-snug break-words">
                     {renderHighlightedSnippet(snippet.text, snippet.terms)}
                   </p>
+                  {showHitTags && (
+                    <div className="flex flex-wrap gap-1 mt-1.5">
+                      {hit.tags!.slice(0, 4).map((t) => {
+                        const matched = activeQueryTagPrefixes.some((p) =>
+                          t.toLowerCase().startsWith(p)
+                        );
+                        return (
+                          <span
+                            key={t}
+                            className={`text-[9px] px-1.5 py-0.2 rounded-full border ${
+                              matched
+                                ? 'bg-indigo-500/25 border-indigo-400/45 text-indigo-100'
+                                : 'bg-slate-800/80 border-slate-700/70 text-slate-400'
+                            }`}
+                          >
+                            #{t}
+                          </span>
+                        );
+                      })}
+                    </div>
+                  )}
                 </button>
               );
             })}

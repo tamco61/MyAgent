@@ -63,6 +63,11 @@ def test_api_end_to_end_without_llm_key(tmp_path: Path, skills_dir: Path) -> Non
         assert srch.status_code == 200
         assert srch.json()["hits"][0]["note_path"].startswith("Politics/Gemini_Policy_Chat")
 
+        tag_srch = client.get("/api/rag/search", params={"q": "#politics"})
+        assert tag_srch.status_code == 200
+        assert tag_srch.json()["hits"]
+        assert all("politics" in (h.get("tags") or []) for h in tag_srch.json()["hits"])
+
         spec = client.post(
             "/api/skills/preview",
             json={"query": "Analyze unit economics", "active_note": "Economics/NoteB.md"},
@@ -127,6 +132,26 @@ def test_api_end_to_end_without_llm_key(tmp_path: Path, skills_dir: Path) -> Non
         assert not (vault_dir / "TempNotebook").exists()
         stats_after = client.get("/api/rag/stats").json()
         assert stats_after["notes_count"] == stats_before["notes_count"] - 1
+
+        # Create notebook-bound session and update its title & notebook via PATCH
+        nb_sess = client.post(
+            "/api/sessions",
+            json={"title": "Robotics Thread", "active_notes": ["Robotics/NoteA.md"], "notebook": "Robotics"},
+        )
+        assert nb_sess.status_code == 200
+        nb_sid = nb_sess.json()["id"]
+        assert nb_sess.json()["notebook"] == "Robotics"
+
+        filtered = client.get("/api/sessions", params={"notebook": "Robotics"}).json()["sessions"]
+        assert any(s["id"] == nb_sid for s in filtered)
+
+        patched = client.patch(
+            f"/api/sessions/{nb_sid}",
+            json={"title": "Renamed Thread", "notebook": "Economics"},
+        )
+        assert patched.status_code == 200
+        assert patched.json()["title"] == "Renamed Thread"
+        assert patched.json()["notebook"] == "Economics"
 
 
 def test_skills_integrity_and_graph_on_vault(tmp_path: Path, skills_dir: Path) -> None:
