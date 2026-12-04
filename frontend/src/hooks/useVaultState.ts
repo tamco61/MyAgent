@@ -46,8 +46,6 @@ export function useVaultState({
   const [noteLoading, setNoteLoading] = useState(false);
   const [centerMode, setCenterMode] = useState<CenterMode>('preview');
 
-  const [scopePaths, setScopePaths] = useState<string[]>([]);
-  const [scopeOnly, setScopeOnly] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
 
   const [graphData, setGraphData] = useState<GraphData | null>(null);
@@ -183,21 +181,6 @@ export function useVaultState({
     }
   }, [refreshGraph, refreshVaultTree, showError]);
 
-  const handleToggleScopePath = useCallback((path: string) => {
-    setScopePaths((prev) =>
-      prev.includes(path) ? prev.filter((p) => p !== path) : [...prev, path]
-    );
-  }, []);
-
-  const handleToggleScopeOnly = useCallback(() => {
-    setScopeOnly((v) => !v);
-  }, []);
-
-  const handleClearScope = useCallback(() => {
-    setScopePaths([]);
-    setScopeOnly(false);
-  }, []);
-
   const handleSaveNote = useCallback(
     async (path: string, content: string) => {
       try {
@@ -235,11 +218,6 @@ export function useVaultState({
       if (deletedPaths.length === 0) return;
 
       const deletedSet = new Set(deletedPaths);
-      setScopePaths((prev) => {
-        const remaining = prev.filter((p) => !deletedSet.has(p));
-        if (remaining.length === 0) setScopeOnly(false);
-        return remaining;
-      });
 
       await refreshVaultTree();
       await Promise.all([refreshRagStats(), refreshGraph(includeSemanticRef.current)]);
@@ -263,11 +241,6 @@ export function useVaultState({
       try {
         await deleteNotebook(folderPath);
         const prefix = `${folderPath.replace(/\/+$/, '')}/`;
-        setScopePaths((prev) => {
-          const remaining = prev.filter((p) => p !== folderPath && !p.startsWith(prefix));
-          if (remaining.length === 0) setScopeOnly(false);
-          return remaining;
-        });
 
         await refreshVaultTree();
         await Promise.all([refreshRagStats(), refreshGraph(includeSemanticRef.current)]);
@@ -364,11 +337,6 @@ export function useVaultState({
             if (activeNotePathRef.current !== currentPath) return;
             const msg = err instanceof Error ? err.message.toLowerCase() : '';
             if (msg.includes('404') || msg.includes('not found')) {
-              setScopePaths((prev) => {
-                const next = prev.filter((p) => p !== currentPath);
-                if (next.length === 0) setScopeOnly(false);
-                return next;
-              });
               closeNote(true);
             }
           });
@@ -409,8 +377,6 @@ export function useVaultState({
     noteLoading,
     centerMode,
     setCenterMode,
-    scopePaths,
-    scopeOnly,
     searchQuery,
     setSearchQuery,
     graphData,
@@ -429,9 +395,6 @@ export function useVaultState({
     closeNote,
     handleToggleSemantic,
     handleReindex,
-    handleToggleScopePath,
-    handleToggleScopeOnly,
-    handleClearScope,
     handleSaveNote,
     handleDeleteNotes,
     handleCreateNotebook,

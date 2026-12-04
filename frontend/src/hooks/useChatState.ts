@@ -39,8 +39,6 @@ export function normalizeStoredMessages(items: StoredChatMessage[]): ChatMessage
 interface UseChatStateOptions {
   activeNotePath: string | null;
   activeNotebook: string;
-  scopePaths: string[];
-  scopeOnly: boolean;
   refreshVaultTree: () => Promise<unknown>;
   refreshRagStats: () => Promise<unknown>;
   refreshGraph: (semantic?: boolean) => Promise<void>;
@@ -52,8 +50,6 @@ interface UseChatStateOptions {
 export function useChatState({
   activeNotePath,
   activeNotebook,
-  scopePaths,
-  scopeOnly,
   refreshVaultTree,
   refreshRagStats,
   refreshGraph,
@@ -114,7 +110,7 @@ export function useChatState({
           {
             active_note: activeNotePath,
             notebook: activeSessionNotebook || null,
-            scope_paths: scopePaths,
+            scope_paths: activeSessionNotebook ? [activeSessionNotebook] : [],
             pinned_skills: pinnedSkills,
           },
           controller.signal
@@ -132,7 +128,7 @@ export function useChatState({
     return () => {
       controller.abort();
     };
-  }, [activeNotePath, activeSessionNotebook, scopePaths, pinnedSkills, allSkills, specRefreshTick]);
+  }, [activeNotePath, activeSessionNotebook, pinnedSkills, allSkills, specRefreshTick]);
 
   const handleSelectSession = useCallback(
     async (sessionId: string) => {
@@ -312,8 +308,8 @@ export function useChatState({
             session_id: sessionId,
             message: text,
             active_note: activeNotePath,
-            scope_paths: scopePaths,
-            scope_only: scopeOnly && scopePaths.length > 0,
+            scope_paths: activeSessionNotebook ? [activeSessionNotebook] : [],
+            scope_only: Boolean(activeSessionNotebook),
             pinned_skills: pinnedSkills,
             enable_web: enableWeb,
           },
@@ -488,6 +484,7 @@ export function useChatState({
     [
       activeNotePath,
       activeNotebook,
+      activeSessionNotebook,
       bumpSpecRefresh,
       enableWeb,
       includeSemanticRef,
@@ -496,8 +493,6 @@ export function useChatState({
       refreshGraph,
       refreshRagStats,
       refreshVaultTree,
-      scopeOnly,
-      scopePaths,
       showError,
       specialization.active_skills,
     ]
@@ -524,6 +519,7 @@ export function useChatState({
     enableWeb,
     sessions,
     activeSessionId,
+    activeSessionNotebook,
     messages,
     isStreaming,
     citedPaths,

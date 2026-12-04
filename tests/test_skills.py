@@ -65,6 +65,22 @@ def test_dynamic_skill_selection_from_notebook_context(tmp_path: Path, skills_di
     assert "Always examine actuator BOM." in spec_notebook_only["notebook_rules"]
     assert "Robotics/_context.md" in spec_notebook_only["context_files"]
 
+    # When bound to a notebook, an open note from another notebook must not hijack context
+    vault.write_note(
+        "Politics/_context.md",
+        "---\nskills: [geopolitics]\n---\nAnalyze sovereign power.\n",
+    )
+    spec_bound = registry.resolve_specialization(
+        vault=vault,
+        embedder=embedder,
+        query="Какие есть ограничения?",
+        active_note="Politics/Tariffs.md",
+        notebook="Robotics",
+    )
+    assert "Robotics/_context.md" in spec_bound["context_files"]
+    assert "Politics/_context.md" not in spec_bound["context_files"]
+    assert "Analyze sovereign power." not in spec_bound["notebook_rules"]
+
 
 def test_custom_skill_crud_and_fallback_protection(tmp_path: Path, skills_dir: Path) -> None:
     vault = VaultManager(tmp_path / "vault")

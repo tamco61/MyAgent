@@ -3,11 +3,8 @@ import {
   Check,
   Database,
   FolderPlus,
-  Layers,
   RefreshCw,
-  RotateCcw,
   Search,
-  Trash2,
   X,
 } from 'lucide-react';
 import { searchRag } from '../api';
@@ -18,17 +15,13 @@ import { VaultTree } from './sidebar/VaultTree';
 interface SidebarProps {
   tree: TreeNode[];
   activeNotePath: string | null;
-  scopePaths: string[];
-  scopeOnly: boolean;
+  focusedNotebook: string;
   searchQuery: string;
   allTags: Array<{ tag: string; count: number }>;
   ragStats: RagStats | null;
   syncing: boolean;
   onSearchQueryChange: (q: string) => void;
   onSelectNote: (path: string) => void;
-  onToggleScopePath: (path: string) => void;
-  onToggleScopeOnly: () => void;
-  onClearScope: () => void;
   onSyncVault: () => Promise<void>;
   onDeleteNotes: (paths: string[]) => Promise<void>;
   onCreateNotebook: (path: string) => Promise<void>;
@@ -38,17 +31,13 @@ interface SidebarProps {
 export function Sidebar({
   tree,
   activeNotePath,
-  scopePaths,
-  scopeOnly,
+  focusedNotebook,
   searchQuery,
   allTags,
   ragStats,
   syncing,
   onSearchQueryChange,
   onSelectNote,
-  onToggleScopePath,
-  onToggleScopeOnly,
-  onClearScope,
   onSyncVault,
   onDeleteNotes,
   onCreateNotebook,
@@ -57,16 +46,10 @@ export function Sidebar({
   const [hits, setHits] = useState<RagHit[]>([]);
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
-  const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
-  const [deleting, setDeleting] = useState(false);
   const [creatingNotebook, setCreatingNotebook] = useState(false);
   const [newNotebookName, setNewNotebookName] = useState('');
   const [notebookSubmitting, setNotebookSubmitting] = useState(false);
   const [notebookError, setNotebookError] = useState<string | null>(null);
-
-  useEffect(() => {
-    setConfirmBulkDelete(false);
-  }, [scopePaths.length]);
 
   useEffect(() => {
     const q = searchQuery.trim();
@@ -84,8 +67,8 @@ export function Sidebar({
         const res = await searchRag({
           q,
           top_k: 10,
-          scope: scopePaths,
-          scope_only: scopeOnly && scopePaths.length > 0,
+          scope: focusedNotebook ? [focusedNotebook] : [],
+          scope_only: false,
         });
         if (!cancelled) {
           setHits(res.hits);
@@ -104,7 +87,7 @@ export function Sidebar({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [searchQuery, scopePaths, scopeOnly]);
+  }, [searchQuery, focusedNotebook]);
 
   const handleCreateNotebookSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -202,105 +185,6 @@ export function Sidebar({
         </div>
       )}
 
-      {/* Active Context Focus Bar */}
-      <div className="px-2.5 py-2 border-b border-slate-800/80 bg-[#0b0f17] space-y-1.5">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 text-[11px] text-slate-300">
-            <Layers className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-            <span>
-              Фокус:{' '}
-              <strong className="text-slate-100">
-                {scopePaths.length > 0 ? `${scopePaths.length} зам.` : 'весь Vault'}
-              </strong>
-            </span>
-          </div>
-
-          {scopePaths.length > 0 && (
-            <button
-              type="button"
-              onClick={onClearScope}
-              className="inline-flex items-center gap-1 text-[10px] text-slate-400 hover:text-rose-300 cursor-pointer transition"
-              title="Сбросить выбранные заметки"
-            >
-              <RotateCcw className="w-3 h-3" />
-              <span>Сбросить</span>
-            </button>
-          )}
-        </div>
-
-        <label
-          className={`flex items-center justify-between gap-2 text-[11px] ${
-            scopePaths.length === 0 ? 'cursor-not-allowed' : 'cursor-pointer'
-          }`}
-        >
-          <span className={scopePaths.length === 0 ? 'text-slate-500' : 'text-slate-300'}>
-            Только выбранные
-          </span>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={scopeOnly}
-            disabled={scopePaths.length === 0}
-            onClick={onToggleScopeOnly}
-            className={`w-8 h-4 rounded-full transition relative disabled:opacity-45 disabled:cursor-not-allowed ${
-              scopePaths.length > 0 ? 'cursor-pointer' : ''
-            } ${scopeOnly && scopePaths.length > 0 ? 'bg-indigo-600' : 'bg-slate-700'}`}
-          >
-            <span
-              className={`block w-3 h-3 rounded-full bg-white transition-transform absolute top-0.5 ${
-                scopeOnly && scopePaths.length > 0 ? 'translate-x-4.5' : 'translate-x-0.5'
-              }`}
-            />
-          </button>
-        </label>
-
-        {scopePaths.length > 0 && (
-          confirmBulkDelete ? (
-            <div className="flex items-center justify-between gap-1.5 px-2 py-1 rounded-md bg-rose-500/15 border border-rose-500/40 text-[11px]">
-              <span className="text-rose-200 truncate">
-                Удалить {scopePaths.length} зам. в корзину?
-              </span>
-              <div className="flex items-center gap-1 shrink-0">
-                <button
-                  type="button"
-                  disabled={deleting}
-                  onClick={async () => {
-                    if (deleting) return;
-                    setDeleting(true);
-                    try {
-                      await onDeleteNotes(scopePaths);
-                      setConfirmBulkDelete(false);
-                    } finally {
-                      setDeleting(false);
-                    }
-                  }}
-                  className="px-1.5 py-0.5 rounded bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white text-[10px] font-medium cursor-pointer"
-                >
-                  {deleting ? '...' : 'Да'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirmBulkDelete(false)}
-                  className="p-0.5 text-slate-300 hover:text-white cursor-pointer"
-                  title="Отмена"
-                >
-                  <X className="w-3 h-3" />
-                </button>
-              </div>
-            </div>
-          ) : (
-            <button
-              type="button"
-              onClick={() => setConfirmBulkDelete(true)}
-              className="bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/25 text-rose-300 text-[11px] rounded-md px-2 py-1 w-full flex items-center justify-center gap-1.5 transition cursor-pointer"
-            >
-              <Trash2 className="w-3 h-3 shrink-0" />
-              <span>Удалить выбранные ({scopePaths.length})</span>
-            </button>
-          )
-        )}
-      </div>
-
       {/* Search Results OR Collapsible Vault Tree */}
       <div className="flex-1 overflow-y-auto p-2 space-y-1">
         {searchQuery.trim() && searchQuery.trim() !== '#' ? (
@@ -389,9 +273,8 @@ export function Sidebar({
             <VaultTree
               tree={tree}
               activeNotePath={activeNotePath}
-              scopePaths={scopePaths}
+              focusedNotebook={focusedNotebook}
               onSelectNote={onSelectNote}
-              onToggleScopePath={onToggleScopePath}
               onDeleteNotes={onDeleteNotes}
               onDeleteNotebook={onDeleteNotebook}
             />

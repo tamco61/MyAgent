@@ -1,13 +1,11 @@
 import { useState } from 'react';
 import {
-  CheckSquare,
   ChevronDown,
   ChevronRight,
   FileText,
   Folder,
   FolderOpen,
   Settings,
-  Square,
   Trash2,
   X,
 } from 'lucide-react';
@@ -26,9 +24,8 @@ function countFilesInFolder(node: TreeFolderNode): number {
 interface VaultTreeProps {
   tree: TreeNode[];
   activeNotePath: string | null;
-  scopePaths: string[];
+  focusedNotebook?: string;
   onSelectNote: (path: string) => void;
-  onToggleScopePath: (path: string) => void;
   onDeleteNotes: (paths: string[]) => Promise<void>;
   onDeleteNotebook: (path: string) => Promise<void>;
 }
@@ -36,9 +33,8 @@ interface VaultTreeProps {
 export function VaultTree({
   tree,
   activeNotePath,
-  scopePaths,
+  focusedNotebook = '',
   onSelectNote,
-  onToggleScopePath,
   onDeleteNotes,
   onDeleteNotebook,
 }: VaultTreeProps) {
@@ -51,19 +47,22 @@ export function VaultTree({
     setCollapsed((prev) => ({ ...prev, [path]: !prev[path] }));
   };
 
-  const scopeSet = new Set(scopePaths);
-
   const renderNode = (node: TreeNode, depth = 0) => {
     if (node.type === 'folder') {
       const isCollapsed = Boolean(collapsed[node.path]);
       const folderStyle = getFolderColor(node.path);
       const count = countFilesInFolder(node);
+      const isFocused = Boolean(focusedNotebook && node.path === focusedNotebook);
 
       return (
         <div key={node.path}>
           <div
             style={{ paddingLeft: `${8 + depth * 12}px` }}
-            className="group pr-1.5 py-1 flex items-center gap-1 text-xs font-medium text-slate-300 hover:text-slate-100 hover:bg-slate-800/50 rounded-md transition"
+            className={`group pr-1.5 py-1 flex items-center gap-1 text-xs font-medium rounded-md transition ${
+              isFocused
+                ? 'bg-indigo-500/12 border border-indigo-400/25 text-slate-100'
+                : 'border border-transparent text-slate-300 hover:text-slate-100 hover:bg-slate-800/50'
+            }`}
           >
             <button
               type="button"
@@ -81,6 +80,14 @@ export function VaultTree({
                 <FolderOpen className="w-3.5 h-3.5 shrink-0" style={{ color: folderStyle.hex }} />
               )}
               <span className="truncate flex-1">{node.name}</span>
+              {isFocused && (
+                <span
+                  title="Активный диалог сфокусирован на этом блокноте"
+                  className="text-[9px] px-1.5 py-0.2 rounded bg-indigo-500/20 text-indigo-200 border border-indigo-400/35 shrink-0"
+                >
+                  фокус
+                </span>
+              )}
               <span className="text-[10px] text-slate-500 group-hover:text-slate-400 tabular-nums shrink-0">
                 {count}
               </span>
@@ -149,7 +156,6 @@ export function VaultTree({
     }
 
     const isActive = activeNotePath === node.path;
-    const isChecked = scopeSet.has(node.path);
 
     return (
       <div
@@ -161,38 +167,20 @@ export function VaultTree({
             : 'text-slate-300 hover:bg-slate-800/55 border border-transparent'
         }`}
       >
-        {node.is_context ? (
-          <span
-            title="Файл правил блокнота (_context.md) — подключается автоматически"
-            className="w-4 h-4 flex items-center justify-center shrink-0 text-amber-400/90"
-          >
-            <Settings className="w-3.5 h-3.5" />
-          </span>
-        ) : (
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onToggleScopePath(node.path);
-            }}
-            title={isChecked ? 'Убрать из фокуса чата' : 'Добавить в фокус чата'}
-            className="w-4 h-4 flex items-center justify-center shrink-0 text-slate-500 hover:text-indigo-300 cursor-pointer"
-          >
-            {isChecked ? (
-              <CheckSquare className="w-3.5 h-3.5 text-indigo-400" />
-            ) : (
-              <Square className="w-3.5 h-3.5 opacity-60 group-hover:opacity-100" />
-            )}
-          </button>
-        )}
-
         <button
           type="button"
           onClick={() => onSelectNote(node.path)}
           className="flex-1 min-w-0 flex items-center gap-1.5 text-left py-0.5 cursor-pointer"
           title={`${node.title} (${node.path})`}
         >
-          {!node.is_context && (
+          {node.is_context ? (
+            <span
+              title="Файл правил блокнота (_context.md) — подключается автоматически"
+              className="w-4 h-4 flex items-center justify-center shrink-0 text-amber-400/90"
+            >
+              <Settings className="w-3.5 h-3.5" />
+            </span>
+          ) : (
             <FileText
               className={`w-3.5 h-3.5 shrink-0 ${
                 isActive ? 'text-indigo-300' : 'text-slate-500 group-hover:text-slate-400'
