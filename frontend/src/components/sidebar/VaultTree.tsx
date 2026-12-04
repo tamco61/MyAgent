@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
@@ -38,18 +38,37 @@ export function VaultTree({
   onDeleteNotes,
   onDeleteNotebook,
 }: VaultTreeProps) {
-  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [confirmDeletePath, setConfirmDeletePath] = useState<string | null>(null);
   const [confirmDeleteFolder, setConfirmDeleteFolder] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
 
+  useEffect(() => {
+    if (!activeNotePath || !activeNotePath.includes('/')) return;
+    const parts = activeNotePath.split('/').slice(0, -1);
+    const ancestors: string[] = [];
+    let acc = '';
+    for (const part of parts) {
+      if (!part) continue;
+      acc = acc ? `${acc}/${part}` : part;
+      ancestors.push(acc);
+    }
+    if (ancestors.length === 0) return;
+    setExpanded((prev) => {
+      if (ancestors.every((a) => prev[a])) return prev;
+      const next = { ...prev };
+      for (const a of ancestors) next[a] = true;
+      return next;
+    });
+  }, [activeNotePath]);
+
   const toggleFolder = (path: string) => {
-    setCollapsed((prev) => ({ ...prev, [path]: !prev[path] }));
+    setExpanded((prev) => ({ ...prev, [path]: !prev[path] }));
   };
 
   const renderNode = (node: TreeNode, depth = 0) => {
     if (node.type === 'folder') {
-      const isCollapsed = Boolean(collapsed[node.path]);
+      const isCollapsed = !expanded[node.path];
       const folderStyle = getFolderColor(node.path);
       const count = countFilesInFolder(node);
       const isFocused = Boolean(focusedNotebook && node.path === focusedNotebook);
