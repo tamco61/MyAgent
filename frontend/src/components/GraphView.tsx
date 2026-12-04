@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Box,
   Cpu,
+  Layers,
   LocateFixed,
   Orbit,
   RefreshCw,
@@ -11,19 +12,25 @@ import {
 } from 'lucide-react';
 import type { GraphData, GraphEdge } from '../types';
 import {
+  buildCollapsedGraphData,
+  getTopFolder,
+  type GraphLayoutMode,
+} from '../utils/graphClustering';
+import {
+  computeFitCamera2D,
   findNodeAt,
   renderGraphFrame,
-  screenToWorld,
   stepGraphPhysics,
   syncGraphNodes,
   type GraphCamera,
   type SimNode,
 } from '../utils/graphEngine';
 import {
+  computeFitCamera3D,
   DEFAULT_CAMERA_3D,
   findNodeAt3D,
-  moveNodeByScreenDelta3D,
   renderGraphFrame3D,
+  rotateCameraQuat,
   stepGraphPhysics3D,
   syncGraphNodes3D,
   type GraphCamera3D,
@@ -32,9 +39,11 @@ import {
 import { getFolderColor } from '../utils/wikilinks';
 
 type ViewDim = '2d' | '3d';
-type InteractionMode3D = 'none' | 'node' | 'orbit' | 'pan';
+type InteractionMode3D = 'none' | 'orbit' | 'roll' | 'pan';
 
 const LS_VIEW_DIM_KEY = 'synapse.graph.viewDim';
+const LS_CLUSTERED_KEY = 'synapse.graph.clustered';
+const LS_LAYOUT_MODE_KEY = 'synapse.graph.layoutMode';
 
 function readStoredViewDim(): ViewDim {
   try {
@@ -44,6 +53,18 @@ function readStoredViewDim(): ViewDim {
     // Ignore storage errors in restricted environments
   }
   return '3d';
+}
+
+function readStoredLayoutMode(): GraphLayoutMode {
+  try {
+    const raw = window.localStorage.getItem(LS_LAYOUT_MODE_KEY);
+    if (raw === 'clustered' || raw === 'force' || raw === 'free') return raw;
+    const legacy = window.localStorage.getItem(LS_CLUSTERED_KEY);
+    if (legacy === 'false') return 'force';
+  } catch {
+    // Ignore storage errors in restricted environments
+  }
+  return 'clustered';
 }
 
 interface GraphViewProps {
@@ -86,23 +107,37 @@ export function GraphView({
   const autoRotateRef = useRef(autoRotate);
   autoRotateRef.current = autoRotate;
 
+  const [layoutMode, setLayoutMode] = useState<GraphLayoutMode>(readStoredLayoutMode);
+  const layoutModeRef = useRef<GraphLayoutMode>(layoutMode);
+  layoutModeRef.current = layoutMode;
+  const prevLayoutModeRef = useRef<GraphLayoutMode>(layoutMode);
+
+  const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(() => new Set());
+
   // 2D simulation state
   const simNodesRef = useRef<SimNode[]>([]);
   const simEdgesRef = useRef<GraphEdge[]>([]);
   const nodeMapRef = useRef<Map<string, SimNode>>(new Map());
   const cameraRef = useRef<GraphCamera>({ panX: 0, panY: 0, zoom: 1 });
+  const fitZoom2DRef = useRef(1);
+  const userControlled2DRef = useRef(false);
   const alphaRef = useRef(1);
-  const dragNodeRef = useRef<SimNode | null>(null);
+  const pressedNode2DRef = useRef<SimNode | null>(null);
   const isPanningRef = useRef(false);
   const hoveredNode2DRef = useRef<SimNode | null>(null);
 
   // 3D simulation state
   const simNodes3DRef = useRef<SimNode3D[]>([]);
   const nodeMap3DRef = useRef<Map<string, SimNode3D>>(new Map());
-  const camera3DRef = useRef<GraphCamera3D>({ ...DEFAULT_CAMERA_3D });
+  const camera3DRef = useRef<GraphCamera3D>({
+    ...DEFAULT_CAMERA_3D,
+    quat: [...DEFAULT_CAMERA_3D.quat],
+  });
+  const fitDistance3DRef = useRef(DEFAULT_CAMERA_3D.distance);
+  const userControlled3DRef = useRef(false);
   const alpha3DRef = useRef(1);
-  const dragNode3DRef = useRef<SimNode3D | null>(null);
-  const orbitVelRef = useRef({ yaw: 0, pitch: 0 });
+  const pressedNode3DRef = useRef<SimNode3D | null>(null);
+  const orbitVelRef = useRef({ vx: 0, vy: 0, vz: 0 });
   const interactionMode3DRef = useRef<InteractionMode3D>('none');
   const hoveredNode3DRef = useRef<SimNode3D | null>(null);
 
@@ -123,22 +158,68 @@ export function GraphView({
 
   const [hovered, setHovered] = useState<HoveredInfo | null>(null);
   const [isDraggingCanvas, setIsDraggingCanvas] = useState(false);
-  const [zoomPct, setZoomPct] = useState(() =>
-    viewDim === '3d'
-      ? Math.round((DEFAULT_CAMERA_3D.distance / camera3DRef.current.distance) * 100)
-      : 100
-  );
+  const [zoomPct, setZoomPct] = useState(100);
 
-  const legendFolders = useMemo(() => {
-    const set = new Set<string>();
+  const computeRelativeZoomPct = useCallback((dim: ViewDim = viewDimRef.current): number => {
+    if (dim === '3d') {
+      const base = Math.max(1, fitDistance3DRef.current);
+      return Math.round((base / Math.max(1, camera3DRef.current.distance)) * 100);
+    }
+    const base = Math.max(0.05, fitZoom2DRef.current);
+    return Math.round((cameraRef.current.zoom / base) * 100);
+  }, []);
+
+  const fitCameraForDim = useCallback((dim: ViewDim, resetAngles = false) => {
+    if (dim === '3d') {
+      const baseAngles = resetAngles ? DEFAULT_CAMERA_3D : camera3DRef.current;
+      const fitted = computeFitCamera3D(simNodes3DRef.current, sizeRef.current, baseAngles);
+      fitDistance3DRef.current = fitted.distance;
+      camera3DRef.current = fitted;
+    } else {
+      const fitted = computeFitCamera2D(simNodesRef.current, sizeRef.current);
+      fitZoom2DRef.current = fitted.zoom;
+      cameraRef.current = fitted;
+    }
+  }, []);
+
+  const { legendFolders, folderCounts } = useMemo(() => {
+    const counts = new Map<string, number>();
     for (const n of graphData?.nodes ?? []) {
-      const top = (n.folder.split('/')[0] || '').trim();
-      if (top && top.toLowerCase() !== 'root') {
-        set.add(top);
+      const top = getTopFolder(n.folder || n.id);
+      if (top) {
+        counts.set(top, (counts.get(top) ?? 0) + 1);
       }
     }
-    return Array.from(set).sort((a, b) => a.localeCompare(b));
+    return {
+      legendFolders: Array.from(counts.keys()).sort((a, b) => a.localeCompare(b)),
+      folderCounts: counts,
+    };
   }, [graphData]);
+
+  const effectiveGraphData = useMemo(
+    () => (graphData ? buildCollapsedGraphData(graphData, collapsedFolders) : null),
+    [graphData, collapsedFolders]
+  );
+
+  const toggleCollapseFolder = useCallback((folder: string) => {
+    setCollapsedFolders((prev) => {
+      const next = new Set(prev);
+      if (next.has(folder)) next.delete(folder);
+      else next.add(folder);
+      return next;
+    });
+  }, []);
+
+  const handleSelectLayoutMode = useCallback((nextMode: GraphLayoutMode) => {
+    if (layoutModeRef.current === nextMode) return;
+    layoutModeRef.current = nextMode;
+    setLayoutMode(nextMode);
+    try {
+      window.localStorage.setItem(LS_LAYOUT_MODE_KEY, nextMode);
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
 
   const handleSwitchViewDim = useCallback((nextDim: ViewDim) => {
     if (viewDimRef.current === nextDim) return;
@@ -152,79 +233,117 @@ export function GraphView({
 
     hoveredNode2DRef.current = null;
     hoveredNode3DRef.current = null;
-    dragNodeRef.current = null;
-    dragNode3DRef.current = null;
+    pressedNode2DRef.current = null;
+    pressedNode3DRef.current = null;
     isPanningRef.current = false;
     interactionMode3DRef.current = 'none';
     setIsDraggingCanvas(false);
     setHovered(null);
 
-    if (nextDim === '3d') {
-      setZoomPct(
-        Math.round((DEFAULT_CAMERA_3D.distance / camera3DRef.current.distance) * 100)
-      );
-    } else {
-      setZoomPct(Math.round(cameraRef.current.zoom * 100));
-    }
+    setZoomPct(computeRelativeZoomPct(nextDim));
     scheduleRenderRef.current();
-  }, []);
+  }, [computeRelativeZoomPct]);
 
   const resetView = useCallback(() => {
     if (viewDimRef.current === '3d') {
-      camera3DRef.current = { ...DEFAULT_CAMERA_3D };
-      orbitVelRef.current = { yaw: 0, pitch: 0 };
+      userControlled3DRef.current = false;
+      orbitVelRef.current = { vx: 0, vy: 0, vz: 0 };
+      fitCameraForDim('3d', true);
       setZoomPct(100);
     } else {
-      cameraRef.current = {
-        panX: sizeRef.current.width / 2,
-        panY: sizeRef.current.height / 2,
-        zoom: 1,
-      };
+      userControlled2DRef.current = false;
+      fitCameraForDim('2d', true);
       setZoomPct(100);
     }
     scheduleRenderRef.current();
-  }, []);
+  }, [fitCameraForDim]);
 
   const zoomBy = useCallback((factor: number) => {
     if (viewDimRef.current === '3d') {
+      userControlled3DRef.current = true;
       const cam = camera3DRef.current;
-      const nextDist = Math.min(1600, Math.max(180, cam.distance / factor));
+      const base = Math.max(1, fitDistance3DRef.current);
+      const minDist = Math.max(120, base * 0.25);
+      const maxDist = Math.max(2400, base * 3.5);
+      const nextDist = Math.min(maxDist, Math.max(minDist, cam.distance / factor));
       cam.distance = nextDist;
-      setZoomPct(Math.round((DEFAULT_CAMERA_3D.distance / nextDist) * 100));
+      setZoomPct(Math.round((base / nextDist) * 100));
     } else {
+      userControlled2DRef.current = true;
       const cam = cameraRef.current;
       const cx = sizeRef.current.width / 2;
       const cy = sizeRef.current.height / 2;
-      const nextZoom = Math.min(3.2, Math.max(0.3, cam.zoom * factor));
+      const base = Math.max(0.05, fitZoom2DRef.current);
+      const minZoom = Math.min(0.12, base * 0.25);
+      const maxZoom = Math.max(3.2, base * 4.5);
+      const nextZoom = Math.min(maxZoom, Math.max(minZoom, cam.zoom * factor));
       const ratio = nextZoom / cam.zoom;
       cam.panX = cx - (cx - cam.panX) * ratio;
       cam.panY = cy - (cy - cam.panY) * ratio;
       cam.zoom = nextZoom;
-      setZoomPct(Math.round(nextZoom * 100));
+      setZoomPct(Math.round((nextZoom / base) * 100));
     }
     scheduleRenderRef.current();
   }, []);
 
-  // Sync graphData into both 2D and 3D simulation nodes/edges while preserving existing coordinates
+  // Sync effectiveGraphData into both 2D and 3D simulation nodes/edges while preserving existing coordinates
   useEffect(() => {
-    if (!graphData) return;
-    const synced2D = syncGraphNodes(graphData, nodeMapRef.current);
+    if (!effectiveGraphData) return;
+
+    if (prevLayoutModeRef.current !== layoutMode) {
+      nodeMapRef.current.clear();
+      nodeMap3DRef.current.clear();
+      prevLayoutModeRef.current = layoutMode;
+    }
+
+    const synced2D = syncGraphNodes(effectiveGraphData, nodeMapRef.current, layoutMode);
     simNodesRef.current = synced2D.nodes;
     nodeMapRef.current = synced2D.nodeMap;
     simEdgesRef.current = synced2D.edges;
-    alphaRef.current = 1;
 
-    const synced3D = syncGraphNodes3D(graphData, nodeMap3DRef.current);
+    const synced3D = syncGraphNodes3D(effectiveGraphData, nodeMap3DRef.current, layoutMode);
     simNodes3DRef.current = synced3D.nodes;
     nodeMap3DRef.current = synced3D.nodeMap;
-    alpha3DRef.current = 1;
+
+    let alpha2D = 1;
+    let alpha3D = 1;
+    if (synced2D.nodes.length > 0 && synced2D.nodes.length <= 250) {
+      for (let i = 0; i < 60; i++) {
+        alpha2D = stepGraphPhysics(
+          synced2D.nodes,
+          synced2D.edges,
+          synced2D.nodeMap,
+          alpha2D,
+          layoutMode
+        );
+        alpha3D = stepGraphPhysics3D(
+          synced3D.nodes,
+          synced2D.edges,
+          synced3D.nodeMap,
+          alpha3D,
+          layoutMode
+        );
+      }
+    }
+    alphaRef.current = alpha2D;
+    alpha3DRef.current = alpha3D;
+
+    hoveredNode2DRef.current = null;
+    hoveredNode3DRef.current = null;
+    setHovered(null);
+
+    userControlled2DRef.current = false;
+    userControlled3DRef.current = false;
+    fitCameraForDim('2d');
+    fitCameraForDim('3d');
+    setZoomPct(100);
 
     scheduleRenderRef.current();
-  }, [graphData]);
+  }, [effectiveGraphData, fitCameraForDim, layoutMode]);
 
   useEffect(() => {
     scheduleRenderRef.current();
-  }, [activeNotePath, scopePaths, citedPaths, includeSemantic, viewDim, autoRotate]);
+  }, [activeNotePath, scopePaths, citedPaths, includeSemantic, viewDim, autoRotate, layoutMode]);
 
   useEffect(() => {
     const onAppearanceChange = () => {
@@ -251,16 +370,34 @@ export function GraphView({
       canvas.style.width = `${w}px`;
       canvas.style.height = `${h}px`;
 
-      if (!initialized) {
-        cameraRef.current = { panX: w / 2, panY: h / 2, zoom: 1 };
-        initialized = true;
-      } else {
-        const dx = (w - sizeRef.current.width) / 2;
-        const dy = (h - sizeRef.current.height) / 2;
-        cameraRef.current.panX += dx;
-        cameraRef.current.panY += dy;
-      }
+      const prevW = sizeRef.current.width;
+      const prevH = sizeRef.current.height;
       sizeRef.current = { width: w, height: h };
+
+      if (!initialized) {
+        initialized = true;
+        if (simNodesRef.current.length > 0 && !userControlled2DRef.current) {
+          fitCameraForDim('2d');
+        } else {
+          cameraRef.current = { panX: w / 2, panY: h / 2, zoom: 1 };
+        }
+        if (simNodes3DRef.current.length > 0 && !userControlled3DRef.current) {
+          fitCameraForDim('3d');
+        }
+      } else {
+        if (!userControlled2DRef.current && simNodesRef.current.length > 0) {
+          fitCameraForDim('2d');
+        } else {
+          const dx = (w - prevW) / 2;
+          const dy = (h - prevH) / 2;
+          cameraRef.current.panX += dx;
+          cameraRef.current.panY += dy;
+        }
+        if (!userControlled3DRef.current && simNodes3DRef.current.length > 0) {
+          fitCameraForDim('3d');
+        }
+      }
+      setZoomPct(computeRelativeZoomPct());
       scheduleRenderRef.current();
     };
 
@@ -268,7 +405,7 @@ export function GraphView({
     const ro = new ResizeObserver(updateSize);
     ro.observe(container);
     return () => ro.disconnect();
-  }, []);
+  }, [computeRelativeZoomPct, fitCameraForDim]);
 
   // Physics + On-Demand Render Loop (stops scheduling when settled and idle)
   useEffect(() => {
@@ -291,21 +428,38 @@ export function GraphView({
               nodes3D,
               edges,
               nodeMap3D,
-              dragNode3DRef.current,
-              alpha3DRef.current
+              alpha3DRef.current,
+              layoutModeRef.current
             );
 
+            if (
+              !userControlled3DRef.current &&
+              nodes3D.length > 0 &&
+              alpha3DRef.current > 0.006
+            ) {
+              const targetCam = computeFitCamera3D(nodes3D, sizeRef.current, cam3D);
+              cam3D.distance += (targetCam.distance - cam3D.distance) * 0.22;
+              cam3D.panX += (targetCam.panX - cam3D.panX) * 0.22;
+              cam3D.panY += (targetCam.panY - cam3D.panY) * 0.22;
+              fitDistance3DRef.current = cam3D.distance;
+            }
+
             if (autoRotateRef.current && interactionMode3DRef.current === 'none') {
-              cam3D.yaw += 0.0022;
+              cam3D.quat = rotateCameraQuat(cam3D.quat, 0, -0.0022, 0);
             } else if (interactionMode3DRef.current === 'none') {
               const vel = orbitVelRef.current;
-              if (Math.abs(vel.yaw) > 0.0002 || Math.abs(vel.pitch) > 0.0002) {
-                cam3D.yaw += vel.yaw;
-                cam3D.pitch = Math.max(-1.42, Math.min(1.42, cam3D.pitch + vel.pitch));
-                vel.yaw *= 0.9;
-                vel.pitch *= 0.9;
-                if (Math.abs(vel.yaw) <= 0.0002) vel.yaw = 0;
-                if (Math.abs(vel.pitch) <= 0.0002) vel.pitch = 0;
+              if (
+                Math.abs(vel.vx) > 0.0002 ||
+                Math.abs(vel.vy) > 0.0002 ||
+                Math.abs(vel.vz) > 0.0002
+              ) {
+                cam3D.quat = rotateCameraQuat(cam3D.quat, vel.vx, vel.vy, vel.vz);
+                vel.vx *= 0.9;
+                vel.vy *= 0.9;
+                vel.vz *= 0.9;
+                if (Math.abs(vel.vx) <= 0.0002) vel.vx = 0;
+                if (Math.abs(vel.vy) <= 0.0002) vel.vy = 0;
+                if (Math.abs(vel.vz) <= 0.0002) vel.vz = 0;
               }
             }
 
@@ -317,13 +471,15 @@ export function GraphView({
               activeNoteId: activeNoteRef.current,
               scopeSet: scopeSetRef.current,
               citedSet: citedSetRef.current,
+              layoutMode: layoutModeRef.current,
             });
           }
         }
 
         const hasInertia =
-          Math.abs(orbitVelRef.current.yaw) > 0.0002 ||
-          Math.abs(orbitVelRef.current.pitch) > 0.0002;
+          Math.abs(orbitVelRef.current.vx) > 0.0002 ||
+          Math.abs(orbitVelRef.current.vy) > 0.0002 ||
+          Math.abs(orbitVelRef.current.vz) > 0.0002;
         if (
           alpha3DRef.current > 0.006 ||
           interactionMode3DRef.current !== 'none' ||
@@ -343,9 +499,22 @@ export function GraphView({
               nodes,
               edges,
               nodeMap,
-              dragNodeRef.current,
-              alphaRef.current
+              alphaRef.current,
+              layoutModeRef.current
             );
+
+            if (
+              !userControlled2DRef.current &&
+              nodes.length > 0 &&
+              alphaRef.current > 0.008
+            ) {
+              const targetCam = computeFitCamera2D(nodes, sizeRef.current);
+              cameraRef.current.zoom += (targetCam.zoom - cameraRef.current.zoom) * 0.22;
+              cameraRef.current.panX += (targetCam.panX - cameraRef.current.panX) * 0.22;
+              cameraRef.current.panY += (targetCam.panY - cameraRef.current.panY) * 0.22;
+              fitZoom2DRef.current = cameraRef.current.zoom;
+            }
+
             renderGraphFrame(ctx, nodes, edges, nodeMap, {
               camera: cameraRef.current,
               size: sizeRef.current,
@@ -354,11 +523,12 @@ export function GraphView({
               activeNoteId: activeNoteRef.current,
               scopeSet: scopeSetRef.current,
               citedSet: citedSetRef.current,
+              layoutMode: layoutModeRef.current,
             });
           }
         }
 
-        if (alphaRef.current > 0.008 || dragNodeRef.current || isPanningRef.current) {
+        if (alphaRef.current > 0.008 || isPanningRef.current) {
           rafId = window.requestAnimationFrame(tick);
         }
       }
@@ -389,31 +559,21 @@ export function GraphView({
     pointerMovedRef.current = false;
 
     if (viewDimRef.current === '3d') {
-      const hit = findNodeAt3D(
+      pressedNode3DRef.current = findNodeAt3D(
         simNodes3DRef.current,
         camera3DRef.current,
         sizeRef.current,
         sx,
         sy
       );
-      orbitVelRef.current = { yaw: 0, pitch: 0 };
+      orbitVelRef.current = { vx: 0, vy: 0, vz: 0 };
 
-      if (hit) {
-        dragNode3DRef.current = hit;
-        interactionMode3DRef.current = 'node';
-        alpha3DRef.current = Math.max(alpha3DRef.current, 0.35);
-        if (autoRotateRef.current) {
-          autoRotateRef.current = false;
-          setAutoRotate(false);
-        }
-      } else if (e.button === 2 || e.button === 1 || e.shiftKey) {
+      if (e.button === 2 || e.button === 1 || e.shiftKey) {
         interactionMode3DRef.current = 'pan';
+      } else if (e.altKey) {
+        interactionMode3DRef.current = 'roll';
       } else {
         interactionMode3DRef.current = 'orbit';
-        if (autoRotateRef.current) {
-          autoRotateRef.current = false;
-          setAutoRotate(false);
-        }
       }
       setIsDraggingCanvas(true);
       canvas.setPointerCapture(e.pointerId);
@@ -421,13 +581,8 @@ export function GraphView({
       return;
     }
 
-    const hit = findNodeAt(simNodesRef.current, cameraRef.current, sx, sy);
-    if (hit) {
-      dragNodeRef.current = hit;
-      alphaRef.current = Math.max(alphaRef.current, 0.35);
-    } else {
-      isPanningRef.current = true;
-    }
+    pressedNode2DRef.current = findNodeAt(simNodesRef.current, cameraRef.current, sx, sy);
+    isPanningRef.current = true;
     setIsDraggingCanvas(true);
     canvas.setPointerCapture(e.pointerId);
   };
@@ -449,27 +604,52 @@ export function GraphView({
 
     if (viewDimRef.current === '3d') {
       const mode3D = interactionMode3DRef.current;
-      if (mode3D === 'node' && dragNode3DRef.current) {
-        moveNodeByScreenDelta3D(
-          dragNode3DRef.current,
-          dx,
-          dy,
-          camera3DRef.current,
-          sizeRef.current
-        );
-        alpha3DRef.current = Math.max(alpha3DRef.current, 0.25);
-        setHovered({ node: dragNode3DRef.current, screenX: sx, screenY: sy });
-        scheduleRenderRef.current();
+      if (mode3D === 'roll' || (mode3D === 'orbit' && e.altKey)) {
+        if (pointerMovedRef.current) {
+          if (autoRotateRef.current) {
+            autoRotateRef.current = false;
+            setAutoRotate(false);
+          }
+          const cam3D = camera3DRef.current;
+          const cx = sizeRef.current.width / 2 + cam3D.panX;
+          const cy = sizeRef.current.height / 2 + cam3D.panY;
+          const lastX = lastPointerPosRef.current.x;
+          const lastY = lastPointerPosRef.current.y;
+          let dRoll: number;
+          if (
+            Math.hypot(sx - cx, sy - cy) >= 24 &&
+            Math.hypot(lastX - cx, lastY - cy) >= 24
+          ) {
+            dRoll = Math.atan2(sy - cy, sx - cx) - Math.atan2(lastY - cy, lastX - cx);
+            if (dRoll > Math.PI) dRoll -= Math.PI * 2;
+            if (dRoll < -Math.PI) dRoll += Math.PI * 2;
+          } else {
+            dRoll = dx * 0.0075;
+          }
+          cam3D.quat = rotateCameraQuat(cam3D.quat, 0, 0, dRoll);
+          orbitVelRef.current = { vx: 0, vy: 0, vz: dRoll * 0.65 };
+          scheduleRenderRef.current();
+        }
       } else if (mode3D === 'orbit') {
-        const cam3D = camera3DRef.current;
-        cam3D.yaw += dx * 0.0065;
-        cam3D.pitch = Math.max(-1.42, Math.min(1.42, cam3D.pitch + dy * 0.0065));
-        orbitVelRef.current = { yaw: dx * 0.004, pitch: dy * 0.004 };
-        scheduleRenderRef.current();
+        if (pointerMovedRef.current) {
+          if (autoRotateRef.current) {
+            autoRotateRef.current = false;
+            setAutoRotate(false);
+          }
+          const cam3D = camera3DRef.current;
+          const dPitch = dy * 0.0065;
+          const dYaw = -dx * 0.0065;
+          cam3D.quat = rotateCameraQuat(cam3D.quat, dPitch, dYaw, 0);
+          orbitVelRef.current = { vx: dy * 0.004, vy: -dx * 0.004, vz: 0 };
+          scheduleRenderRef.current();
+        }
       } else if (mode3D === 'pan') {
-        camera3DRef.current.panX += dx;
-        camera3DRef.current.panY += dy;
-        scheduleRenderRef.current();
+        if (pointerMovedRef.current) {
+          userControlled3DRef.current = true;
+          camera3DRef.current.panX += dx;
+          camera3DRef.current.panY += dy;
+          scheduleRenderRef.current();
+        }
       } else {
         const hit = findNodeAt3D(
           simNodes3DRef.current,
@@ -494,19 +674,13 @@ export function GraphView({
       return;
     }
 
-    if (dragNodeRef.current) {
-      const { wx, wy } = screenToWorld(cameraRef.current, sx, sy);
-      dragNodeRef.current.x = wx;
-      dragNodeRef.current.y = wy;
-      dragNodeRef.current.vx = 0;
-      dragNodeRef.current.vy = 0;
-      alphaRef.current = Math.max(alphaRef.current, 0.25);
-      setHovered({ node: dragNodeRef.current, screenX: sx, screenY: sy });
-      scheduleRenderRef.current();
-    } else if (isPanningRef.current) {
-      cameraRef.current.panX += dx;
-      cameraRef.current.panY += dy;
-      scheduleRenderRef.current();
+    if (isPanningRef.current) {
+      if (pointerMovedRef.current) {
+        userControlled2DRef.current = true;
+        cameraRef.current.panX += dx;
+        cameraRef.current.panY += dy;
+        scheduleRenderRef.current();
+      }
     } else {
       const hit = findNodeAt(simNodesRef.current, cameraRef.current, sx, sy);
       const prevHit = hoveredNode2DRef.current;
@@ -531,24 +705,28 @@ export function GraphView({
     }
 
     if (viewDimRef.current === '3d') {
-      if (interactionMode3DRef.current === 'node' && dragNode3DRef.current) {
-        const clicked = dragNode3DRef.current;
-        if (!pointerMovedRef.current) {
+      const clicked = pressedNode3DRef.current;
+      pressedNode3DRef.current = null;
+      if (!pointerMovedRef.current && clicked) {
+        if (clicked.is_cluster && clicked.cluster_folder) {
+          toggleCollapseFolder(clicked.cluster_folder);
+        } else {
           onOpenNote(clicked.id);
         }
       }
-      dragNode3DRef.current = null;
       interactionMode3DRef.current = 'none';
       setIsDraggingCanvas(false);
       scheduleRenderRef.current();
       return;
     }
 
-    if (dragNodeRef.current) {
-      const clicked = dragNodeRef.current;
-      dragNodeRef.current = null;
-      if (!pointerMovedRef.current) {
-        onOpenNote(clicked.id);
+    const clicked2D = pressedNode2DRef.current;
+    pressedNode2DRef.current = null;
+    if (!pointerMovedRef.current && clicked2D) {
+      if (clicked2D.is_cluster && clicked2D.cluster_folder) {
+        toggleCollapseFolder(clicked2D.cluster_folder);
+      } else {
+        onOpenNote(clicked2D.id);
       }
     }
     isPanningRef.current = false;
@@ -562,11 +740,26 @@ export function GraphView({
     if (!canvas) return;
 
     if (viewDimRef.current === '3d') {
+      if (e.altKey) {
+        const dRoll = (e.deltaY > 0 ? 1 : -1) * 0.08;
+        camera3DRef.current.quat = rotateCameraQuat(
+          camera3DRef.current.quat,
+          0,
+          0,
+          dRoll
+        );
+        scheduleRenderRef.current();
+        return;
+      }
+      userControlled3DRef.current = true;
       const factor = e.deltaY < 0 ? 0.91 : 1.1;
       const cam = camera3DRef.current;
-      const nextDist = Math.min(1600, Math.max(180, cam.distance * factor));
+      const base = Math.max(1, fitDistance3DRef.current);
+      const minDist = Math.max(120, base * 0.25);
+      const maxDist = Math.max(2400, base * 3.5);
+      const nextDist = Math.min(maxDist, Math.max(minDist, cam.distance * factor));
       cam.distance = nextDist;
-      setZoomPct(Math.round((DEFAULT_CAMERA_3D.distance / nextDist) * 100));
+      setZoomPct(Math.round((base / nextDist) * 100));
       scheduleRenderRef.current();
       return;
     }
@@ -575,19 +768,25 @@ export function GraphView({
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
 
+    userControlled2DRef.current = true;
     const factor = e.deltaY < 0 ? 1.1 : 0.9;
     const cam = cameraRef.current;
-    const nextZoom = Math.min(3.2, Math.max(0.3, cam.zoom * factor));
+    const base = Math.max(0.05, fitZoom2DRef.current);
+    const minZoom = Math.min(0.12, base * 0.25);
+    const maxZoom = Math.max(3.2, base * 4.5);
+    const nextZoom = Math.min(maxZoom, Math.max(minZoom, cam.zoom * factor));
     const ratio = nextZoom / cam.zoom;
     cam.panX = sx - (sx - cam.panX) * ratio;
     cam.panY = sy - (sy - cam.panY) * ratio;
     cam.zoom = nextZoom;
-    setZoomPct(Math.round(nextZoom * 100));
+    setZoomPct(Math.round((nextZoom / base) * 100));
     scheduleRenderRef.current();
   };
 
-  const nodeCount = graphData?.nodes.length ?? 0;
-  const edgeCount = graphData?.edges.length ?? 0;
+  const nodeCount = effectiveGraphData?.nodes.length ?? 0;
+  const edgeCount = effectiveGraphData?.edges.length ?? 0;
+  const allCollapsed =
+    legendFolders.length > 0 && collapsedFolders.size >= legendFolders.length;
 
   return (
     <div ref={containerRef} className="relative w-full h-full bg-ui-input overflow-hidden select-none">
@@ -656,6 +855,53 @@ export function GraphView({
             >
               <Box className="w-3 h-3" />
               <span>3D</span>
+            </button>
+          </div>
+
+          <div
+            role="group"
+            aria-label="Режим раскладки графа"
+            className="inline-flex items-center p-0.5 rounded-lg bg-ui-header/90 border border-slate-800 text-[11px] backdrop-blur"
+          >
+            <button
+              type="button"
+              onClick={() => handleSelectLayoutMode('clustered')}
+              aria-pressed={layoutMode === 'clustered'}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-medium transition cursor-pointer ${
+                layoutMode === 'clustered'
+                  ? 'bg-indigo-500/25 text-indigo-200 shadow-sm'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+              title="Группировка созвездий по блокнотам"
+            >
+              <Layers className="w-3 h-3" />
+              <span>Кластеры</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSelectLayoutMode('force')}
+              aria-pressed={layoutMode === 'force'}
+              className={`px-2 py-0.5 rounded-md font-medium transition cursor-pointer ${
+                layoutMode === 'force'
+                  ? 'bg-indigo-500/25 text-indigo-200 shadow-sm'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+              title="Органическая физика с притяжением по связям"
+            >
+              Связи
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSelectLayoutMode('free')}
+              aria-pressed={layoutMode === 'free'}
+              className={`px-2 py-0.5 rounded-md font-medium transition cursor-pointer ${
+                layoutMode === 'free'
+                  ? 'bg-indigo-500/25 text-indigo-200 shadow-sm'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+              title="Равномерная раскладка без притяжения гравитацией и связями"
+            >
+              Без притяжения
             </button>
           </div>
 
@@ -734,26 +980,68 @@ export function GraphView({
             type="button"
             onClick={resetView}
             className="p-1 rounded hover:bg-slate-800 text-slate-300 cursor-pointer border-l border-slate-800 ml-0.5 pl-1.5"
-            title="Сбросить вид"
+            title="Вместить весь граф (100%)"
           >
             <LocateFixed className="w-3.5 h-3.5" />
           </button>
         </div>
       </div>
 
-      {/* Bottom-Left Legend */}
-      <div className="absolute bottom-3 left-3 max-w-xs rounded-xl bg-ui-header/90 border border-slate-800/90 backdrop-blur px-3 py-2.5 text-[11px] text-slate-300 space-y-2 pointer-events-none">
+      {/* Bottom-Left Interactive Legend */}
+      <div className="absolute bottom-3 left-3 max-w-sm rounded-xl bg-ui-header/90 border border-slate-800/90 backdrop-blur px-3 py-2.5 text-[11px] text-slate-300 space-y-2 pointer-events-auto">
         {legendFolders.length > 0 && (
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-            {legendFolders.map((folder) => {
-              const style = getFolderColor(folder);
-              return (
-                <span key={folder} className="inline-flex items-center gap-1.5">
-                  <span className={`w-2.5 h-2.5 rounded-full ${style.dotClass}`} />
-                  {folder}
-                </span>
-              );
-            })}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2 text-[10px] text-slate-400">
+              <span>Блокноты (клик — свернуть/развернуть)</span>
+              {legendFolders.length >= 2 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setCollapsedFolders(
+                      allCollapsed ? new Set() : new Set(legendFolders)
+                    )
+                  }
+                  className="text-indigo-300 hover:text-indigo-200 hover:underline cursor-pointer shrink-0"
+                >
+                  {allCollapsed ? 'Развернуть все' : 'Свернуть все'}
+                </button>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {legendFolders.map((folder) => {
+                const style = getFolderColor(folder);
+                const isCollapsed = collapsedFolders.has(folder);
+                const cnt = folderCounts.get(folder) ?? 0;
+                return (
+                  <button
+                    key={folder}
+                    type="button"
+                    onClick={() => toggleCollapseFolder(folder)}
+                    aria-pressed={isCollapsed}
+                    title={
+                      isCollapsed
+                        ? `Развернуть блокнот «${folder}» (${cnt})`
+                        : `Свернуть блокнот «${folder}» в супер-узел (${cnt})`
+                    }
+                    className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-[11px] transition cursor-pointer ${
+                      isCollapsed
+                        ? 'bg-ui-input border-dashed border-indigo-400/50 text-slate-200'
+                        : 'bg-slate-800/40 hover:bg-slate-800/80 border-slate-800 text-slate-300'
+                    }`}
+                  >
+                    <span
+                      className={`w-2 h-2 rounded-full shrink-0 ${style.dotClass} ${
+                        isCollapsed ? 'ring-2 ring-indigo-400/50' : ''
+                      }`}
+                    />
+                    <span>{folder}</span>
+                    <span className="text-[10px] text-slate-400 tabular-nums">
+                      {isCollapsed ? `[${cnt}]` : cnt}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
           </div>
         )}
 
@@ -783,12 +1071,6 @@ export function GraphView({
             источник ИИ
           </span>
         </div>
-
-        {viewDim === '3d' && (
-          <div className="border-t border-slate-800/80 pt-1.5 text-[10px] text-slate-500">
-            ЛКМ — вращение · ПКМ / Shift — сдвиг · колесо — зум
-          </div>
-        )}
       </div>
 
       {/* Hover Tooltip */}
@@ -810,7 +1092,9 @@ export function GraphView({
             </span>
           </div>
           <div className="text-[10px] font-mono text-slate-400 truncate mb-1.5">
-            {hovered.node.id}
+            {hovered.node.is_cluster
+              ? `Свёрнутый блокнот · заметок: ${hovered.node.cluster_count ?? 0}`
+              : hovered.node.id}
           </div>
           <div className="flex items-center justify-between text-[10px] text-slate-400">
             <span>Связей: {hovered.node.degree}</span>
@@ -835,7 +1119,9 @@ export function GraphView({
             </div>
           )}
           <div className="mt-1.5 text-[10px] text-indigo-300">
-            Нажмите, чтобы открыть заметку
+            {hovered.node.is_cluster
+              ? 'Нажмите, чтобы развернуть блокнот'
+              : 'Нажмите, чтобы открыть заметку'}
           </div>
         </div>
       )}

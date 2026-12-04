@@ -521,3 +521,96 @@ async def test_mcp_read_note_and_list_notes_pagination(tmp_path: Path, skills_di
         assert chunk2["truncated"] is True
         assert chunk2["next_offset"] is None
         assert "Section 5" in chunk2["content"]
+
+
+@pytest.mark.asyncio
+async def test_mcp_list_trash_restore_and_frontmatter_repair(tmp_path: Path, skills_dir: Path) -> None:
+    vault_dir = tmp_path / "vault"
+    data_dir = tmp_path / "data"
+    vault_dir.mkdir(parents=True)
+    (vault_dir / "Physics").mkdir()
+    (vault_dir / "Physics" / "Deleted_Note.md").write_text("# Deleted\n\nLost content.\n", encoding="utf-8")
+    (vault_dir / "TempFolder").mkdir()
+    (vault_dir / "TempFolder" / "_context.md").write_text("# Rules\n", encoding="utf-8")
+    (vault_dir / "TempFolder" / "One.md").write_text("# One\n\nInside folder.\n", encoding="utf-8")
+
+    # Simulate items already sitting in .trash/ (e.g. deleted from UI or a prior session)
+    trash_dir = vault_dir / ".trash"
+    trash_dir.mkdir()
+    (vault_dir / "Physics" / "Deleted_Note.md").rename(trash_dir / "20261205_000100__Physics__Deleted_Note.md")
+    (vault_dir / "TempFolder").rename(trash_dir / "20261205_000101__notebook__TempFolder")
+
+    RagEngine(data_dir / "brain.db", LocalEmbedder(provider="hash"))
+
+    env = dict(os.environ)
+    env["VAULT_DIR"] = str(vault_dir)
+    env["SKILLS_DIR"] = str(skills_dir)
+    env["DATA_DIR"] = str(data_dir)
+    env["EMBEDDING_PROVIDER"] = "hash"
+
+    async with MCPServerStdio(
+        name="test-vault-mcp-trash",
+        params={
+            "command": sys.executable,
+            "args": ["-m", "backend.mcp_server"],
+            "cwd": str(ROOT_DIR),
+            "env": env,
+        },
+        client_session_timeout_seconds=20.0,
+    ) as server:
+        def _parse(res: object) -> dict:
+            return json.loads("".join(getattr(c, "text", "") for c in res.content))
+
+        all_trash = _parse(await server.call_tool("list_trash", {}))
+        assert all_trash["total_count"] == 2
+        kinds = {item["kind"]: item for item in all_trash["items"]}
+        assert kinds["note"]["original_path"] == "Physics/Deleted_Note.md"
+        assert kinds["notebook"]["original_path"] == "TempFolder"
+        assert kinds["notebook"]["notes_count"] == 1
+
+        only_notes = _parse(await server.call_tool("list_trash", {"kind": "note"}))
+        assert only_notes["total_count"] == 1
+        assert only_notes["items"][0]["kind"] == "note"
+
+        restored_note = _parse(
+            await server.call_tool("restore_note", {"trash_path": kinds["note"]["trash_path"]})
+        )
+        assert restored_note["status"] == "restored_and_indexed"
+        assert restored_note["path"] == "Physics/Deleted_Note.md"
+
+        restored_nb = _parse(
+            await server.call_tool("restore_notebook", {"trash_path": kinds["notebook"]["trash_path"]})
+        )
+        assert restored_nb["status"] == "restored_and_indexed"
+        assert restored_nb["restored_path"] == "TempFolder"
+
+        after_trash = _parse(await server.call_tool("list_trash", {}))
+        assert after_trash["total_count"] == 0
+
+        # Malformed ---tags: [...] on both append-create and overwrite gets cleanly repaired
+        malformed_append = (
+            "---tags: [физика, космология, CP-нарушение]\n"
+            "---\n\n"
+            "# Проблема асимметрии\n\n"
+            "Текст.\n"
+        )
+        _parse(
+            await server.call_tool(
+                "write_or_update_note",
+                {"note_path": "Physics/Append_Clean.md", "content": malformed_append, "mode": "append"},
+            )
+        )
+        append_text = (vault_dir / "Physics" / "Append_Clean.md").read_text(encoding="utf-8")
+        assert "---tags:" not in append_text
+        assert append_text.startswith("---\n")
+
+        _parse(
+            await server.call_tool(
+                "write_or_update_note",
+                {"note_path": "Physics/Overwrite_Clean.md", "content": malformed_append, "mode": "overwrite"},
+            )
+        )
+        overwrite_text = (vault_dir / "Physics" / "Overwrite_Clean.md").read_text(encoding="utf-8")
+        assert "---tags:" not in overwrite_text
+        assert overwrite_text.startswith("---\n")
+

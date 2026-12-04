@@ -106,6 +106,9 @@ export interface GraphNode {
   author_model?: string | null;
   word_count: number;
   degree: number;
+  is_cluster?: boolean;
+  cluster_count?: number;
+  cluster_folder?: string;
 }
 
 export interface GraphEdge {
@@ -113,6 +116,7 @@ export interface GraphEdge {
   target: string;
   type: 'wikilink' | 'semantic';
   weight: number;
+  bundle_count?: number;
 }
 
 export interface GraphData {

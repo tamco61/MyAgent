@@ -81,6 +81,17 @@ def _resolve_dir(env_name: str, default_sub: str) -> Path:
     return (ROOT_DIR / default_sub).resolve()
 
 
+def _parse_optional_positive_int(env_name: str) -> int | None:
+    raw = os.getenv(env_name, "").strip().lower()
+    if not raw or raw in ("0", "none", "null", "false", "unlimited", "off"):
+        return None
+    try:
+        val = int(raw)
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
 @dataclass
 class RuntimeProviderOverride:
     """In-memory runtime overrides from UI (never persisted to git)."""
@@ -108,6 +119,9 @@ class Settings:
             "EMBEDDING_MODEL",
             "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
         ).strip()
+    )
+    agent_max_turns: int | None = field(
+        default_factory=lambda: _parse_optional_positive_int("AGENT_MAX_TURNS")
     )
     override: RuntimeProviderOverride = field(default_factory=RuntimeProviderOverride)
     provider_overrides: dict[str, RuntimeProviderOverride] = field(default_factory=dict)

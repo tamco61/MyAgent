@@ -15,6 +15,10 @@ INLINE_TAG_RE = re.compile(r"(?:^|\s)#([A-Za-zА-Яа-яЁё0-9_/-]{2,40})")
 FENCED_CODE_RE = re.compile(r"```[\s\S]*?```", re.MULTILINE)
 INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n?", re.DOTALL)
+INLINE_OPEN_FRONTMATTER_RE = re.compile(
+    r"^---(?=[A-Za-z_][A-Za-z0-9_-]*\s*:)(.*?)\n---\s*\n?",
+    re.DOTALL,
+)
 H1_RE = re.compile(r"^#\s+(.+)$", re.MULTILINE)
 
 ALLOWED_EXTENSIONS = {".md", ".txt"}
@@ -23,13 +27,17 @@ ALLOWED_EXTENSIONS = {".md", ".txt"}
 def parse_frontmatter(raw_text: str) -> tuple[dict[str, Any], str]:
     """Extract YAML frontmatter dict and remaining Markdown body."""
     match = FRONTMATTER_RE.match(raw_text)
+    used_inline_fallback = False
+    if not match:
+        match = INLINE_OPEN_FRONTMATTER_RE.match(raw_text)
+        used_inline_fallback = match is not None
     if not match:
         return {}, raw_text
     yaml_block = match.group(1)
     body = raw_text[match.end() :]
     try:
         parsed = yaml.safe_load(yaml_block)
-        if isinstance(parsed, dict):
+        if isinstance(parsed, dict) and (parsed or not used_inline_fallback):
             return parsed, body
     except yaml.YAMLError:
         pass
@@ -508,29 +516,59 @@ class VaultManager:
         """Append insight or structured content to an existing or new note."""
         target = self.resolve_path(rel_path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        chunk = content.strip()
-        if heading:
-            chunk = f"## {heading.strip()}\n\n{chunk}"
+        in_fm, in_body = parse_frontmatter(content.strip())
+        clean_body = in_body.strip()
+        chunk = f"## {heading.strip()}\n\n{clean_body}" if heading else clean_body
 
         if target.is_file():
-            existing = target.read_text(encoding="utf-8", errors="replace").rstrip()
-            separator = "\n\n---\n\n" if existing else ""
-            updated = f"{existing}{separator}{chunk}\n"
+            raw_existing = target.read_text(encoding="utf-8", errors="replace")
+            existing_fm, existing_body = parse_frontmatter(raw_existing)
+            incoming_tags = normalize_tags(
+                [*normalize_tags(in_fm.get("tags")), *normalize_tags(tags)]
+            )
+            if incoming_tags:
+                existing_fm["tags"] = normalize_tags(
+                    [*normalize_tags(existing_fm.get("tags")), *incoming_tags]
+                )
+            existing_clean = existing_body.rstrip()
+            if existing_clean and chunk:
+                combined_body = f"{existing_clean}\n\n---\n\n{chunk}\n"
+            elif chunk:
+                combined_body = f"{chunk}\n"
+            else:
+                combined_body = f"{existing_clean}\n" if existing_clean else ""
+            updated = (
+                dump_frontmatter(existing_fm, combined_body)
+                if existing_fm
+                else combined_body
+            )
         else:
-            title = Path(rel_path).stem.replace("_", " ")
-            h1_first = H1_RE.match(chunk.lstrip())
-            if h1_first:
-                title = h1_first.group(1).strip()
-            fm: dict[str, Any] = {
-                "title": title,
-                "created_at": datetime.now().astimezone().strftime("%Y-%m-%d"),
-            }
-            if tags:
-                fm["tags"] = tags
+            h1_first = H1_RE.match(clean_body.lstrip())
+            fm: dict[str, Any] = dict(in_fm)
+            if not fm.get("title"):
+                fm["title"] = (
+                    h1_first.group(1).strip()
+                    if h1_first
+                    else Path(rel_path).stem.replace("_", " ")
+                )
+            if not fm.get("created_at"):
+                fm["created_at"] = datetime.now().astimezone().strftime("%Y-%m-%d")
+            merged_tags = normalize_tags(
+                [*normalize_tags(in_fm.get("tags")), *normalize_tags(tags)]
+            )
+            if merged_tags:
+                fm["tags"] = merged_tags
             clean_model = format_model_badge(author_model)
             if clean_model:
                 fm["author_model"] = clean_model
-            body_out = f"{chunk}\n" if h1_first else f"# {title}\n\n{chunk}\n"
+            if h1_first or heading:
+                body_out = f"{chunk}\n" if chunk else ""
+            else:
+                body_out = (
+                    f"# {fm['title']}\n\n{chunk}\n"
+                    if chunk
+                    else f"# {fm['title']}\n"
+                )
             updated = dump_frontmatter(fm, body_out)
 
         target.write_text(updated, encoding="utf-8")
@@ -604,28 +642,57 @@ class VaultManager:
             "trashed_at": timestamp,
         }
 
-    def list_trash(self) -> list[dict[str, str]]:
-        """List soft-deleted notes inside vault/.trash (newest first)."""
+    def list_trash(self) -> list[dict[str, Any]]:
+        """List soft-deleted notes and notebook folders inside vault/.trash (newest first)."""
         trash_dir = self.vault_dir / ".trash"
         if not trash_dir.is_dir():
             return []
-        items: list[dict[str, str]] = []
+        items: list[dict[str, Any]] = []
+        notebook_re = re.compile(r"^(\d{8}_\d{6})__notebook__(.+)$")
         for p in sorted(trash_dir.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
-            if not p.is_file():
-                continue
-            original_guess = p.name
-            if "__" in p.name:
-                parts = p.name.split("__")
-                # Timestamp format YYYYMMDD_HHMMSS has one underscore, followed by __ and encoded path
-                if len(parts) >= 2 and re.fullmatch(r"\d{8}_\d{6}", parts[0]):
-                    original_guess = "/".join(parts[1:])
-            items.append(
-                {
-                    "trash_path": self.rel_str(p),
-                    "name": p.name,
-                    "original_path": original_guess,
-                }
-            )
+            if p.is_file():
+                original_guess = p.name
+                trashed_at = ""
+                if "__" in p.name:
+                    parts = p.name.split("__")
+                    # Timestamp format YYYYMMDD_HHMMSS has one underscore, followed by __ and encoded path
+                    if len(parts) >= 2 and re.fullmatch(r"\d{8}_\d{6}", parts[0]):
+                        trashed_at = parts[0]
+                        original_guess = "/".join(parts[1:])
+                items.append(
+                    {
+                        "kind": "note",
+                        "trash_path": self.rel_str(p),
+                        "name": p.name,
+                        "original_path": original_guess,
+                        "trashed_at": trashed_at,
+                    }
+                )
+            elif p.is_dir():
+                m = notebook_re.match(p.name)
+                if m:
+                    trashed_at = m.group(1)
+                    original_guess = m.group(2).replace("__", "/")
+                else:
+                    trashed_at = ""
+                    original_guess = p.name
+                notes_count = sum(
+                    1
+                    for sub in p.rglob("*")
+                    if sub.is_file()
+                    and sub.suffix.lower() in ALLOWED_EXTENSIONS
+                    and not sub.name.startswith("_context")
+                )
+                items.append(
+                    {
+                        "kind": "notebook",
+                        "trash_path": self.rel_str(p),
+                        "name": p.name,
+                        "original_path": original_guess,
+                        "trashed_at": trashed_at,
+                        "notes_count": notes_count,
+                    }
+                )
         return items
 
     def restore_note(self, trash_path: str, target_path: str | None = None) -> dict[str, Any]:
