@@ -13,11 +13,14 @@ import type {
   ChatMessage,
   ChatSession,
   NoteSummary,
+  ProviderName,
   ProviderStatus,
   ProviderUpdatePayload,
+  SettingsTab,
   SkillDef,
   SpecializationState,
 } from '../types';
+import type { ModelLibrary } from '../hooks/useModelLibrary';
 import { getFolderColor } from '../utils/wikilinks';
 import { ProviderSelector } from './ProviderSelector';
 import { ChatHistoryView } from './chat/ChatHistoryView';
@@ -30,6 +33,7 @@ interface ChatPanelProps {
   messages: ChatMessage[];
   isStreaming: boolean;
   provider: ProviderStatus | null;
+  savedModels: ModelLibrary;
   specialization: SpecializationState;
   allSkills: SkillDef[];
   pinnedSkills: string[];
@@ -46,8 +50,7 @@ interface ChatPanelProps {
   onDeleteSession: (sessionId: string) => void;
   onTogglePinSkill: (skillId: string) => void;
   onClearPinnedSkills: () => void;
-  onCreateRole: () => void;
-  onEditRole: (role: SkillDef) => void;
+  onOpenSettings: (tab: SettingsTab, opts?: { provider?: ProviderName }) => void;
   onToggleWeb: () => void;
   onSendMessage: (text: string) => Promise<void>;
   onStopStreaming: () => void;
@@ -67,6 +70,7 @@ export function ChatPanel({
   messages,
   isStreaming,
   provider,
+  savedModels,
   specialization,
   allSkills,
   pinnedSkills,
@@ -83,8 +87,7 @@ export function ChatPanel({
   onDeleteSession,
   onTogglePinSkill,
   onClearPinnedSkills,
-  onCreateRole,
-  onEditRole,
+  onOpenSettings,
   onToggleWeb,
   onSendMessage,
   onStopStreaming,
@@ -176,12 +179,12 @@ export function ChatPanel({
 
   return (
     <aside
-      className={`w-full flex-1 min-w-0 bg-[#0d1119] flex flex-col min-h-0 ${
+      className={`w-full flex-1 min-w-0 bg-ui-panel flex flex-col min-h-0 ${
         expanded ? '' : 'border-l border-slate-800/90'
       }`}
     >
       {/* Top Header Bar */}
-      <div className="h-11 shrink-0 px-3 border-b border-slate-800/80 bg-[#0e121b] flex items-center justify-between gap-2">
+      <div className="h-11 shrink-0 px-3 border-b border-slate-800/80 bg-ui-header flex items-center justify-between gap-2">
         {historyOpen ? (
           <>
             <div className="flex items-center gap-2 min-w-0">
@@ -266,7 +269,7 @@ export function ChatPanel({
                   </button>
 
                   {notebookMenuOpen && (
-                    <div className="absolute right-0 top-full mt-1.5 w-52 rounded-xl bg-[#131824] border border-slate-700/80 shadow-2xl p-1.5 z-50 space-y-0.5">
+                    <div className="absolute right-0 top-full mt-1.5 w-52 rounded-xl bg-ui-elevated border border-slate-700/80 shadow-2xl p-1.5 z-50 space-y-0.5">
                       <div className="px-2 py-1 text-[10px] uppercase tracking-wider text-slate-500">
                         Фокус диалога
                       </div>
@@ -383,21 +386,28 @@ export function ChatPanel({
           />
 
           {/* Unified Composer */}
-          <div className="shrink-0 px-3 pb-3 pt-2 bg-[#0d1119] border-t border-slate-800/60">
-            <div className={expanded ? 'max-w-3xl mx-auto w-full' : 'w-full'}>
-              <div className="rounded-2xl bg-[#121722] border border-slate-800/90 focus-within:border-indigo-500/60 transition">
+          <div className="shrink-0 px-3 pb-3 pt-2 bg-ui-panel border-t border-slate-800/60">
+            <div className={expanded ? 'max-w-[var(--ui-reading-max-w)] mx-auto w-full' : 'w-full'}>
+              <div className="rounded-2xl bg-ui-elevated border border-slate-800/90 focus-within:border-indigo-500/60 transition">
                 <textarea
                   value={input}
                   onChange={(e) => setInput(e.target.value)}
                   onKeyDown={handleKeyDown}
                   rows={2}
                   placeholder="Спросить Synapse... (Enter — отправить, Shift+Enter — перенос)"
-                  className="w-full bg-transparent px-3.5 pt-2.5 pb-1 text-[13px] text-slate-100 placeholder-slate-500 focus:outline-none resize-none leading-relaxed"
+                  className="w-full bg-transparent px-3.5 pt-2.5 pb-1 text-[length:var(--ui-chat-size)] text-slate-100 placeholder-slate-500 focus:outline-none resize-none leading-relaxed"
                 />
 
                 <div className="flex items-center justify-between gap-1.5 px-2.5 pb-2 pt-1 relative">
                   <div className="flex items-center gap-1 min-w-0">
-                    <ProviderSelector provider={provider} onUpdateProvider={onUpdateProvider} />
+                    <ProviderSelector
+                      provider={provider}
+                      savedModels={savedModels}
+                      onUpdateProvider={onUpdateProvider}
+                      onOpenModelSettings={(provId) =>
+                        onOpenSettings('models', provId ? { provider: provId } : undefined)
+                      }
+                    />
 
                     {/* Web Search Toggle */}
                     <button
@@ -455,8 +465,7 @@ export function ChatPanel({
                       hasContextRules={hasContextRules}
                       onTogglePinSkill={onTogglePinSkill}
                       onClearPinnedSkills={onClearPinnedSkills}
-                      onCreateRole={onCreateRole}
-                      onEditRole={onEditRole}
+                      onOpenAgentSettings={() => onOpenSettings('agents')}
                       onOpenNote={onOpenNote}
                       onCloseMenu={() => setSkillsMenuOpen(false)}
                     />

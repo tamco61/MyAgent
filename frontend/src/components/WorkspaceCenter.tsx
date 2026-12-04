@@ -157,9 +157,9 @@ export function WorkspaceCenter({
   const folderColor = activeNote ? getFolderColor(activeNote.path) : null;
 
   return (
-    <main className="flex-1 min-w-0 flex flex-col bg-[#0b0e14] min-h-0">
+    <main className="flex-1 min-w-0 flex flex-col bg-ui-canvas min-h-0">
       {/* Top Mode & Breadcrumb Bar */}
-      <div className="min-h-11 shrink-0 border-b border-slate-800/80 bg-[#0e131c] px-3.5 py-1.5 flex flex-wrap items-center justify-between gap-2">
+      <div className="min-h-11 shrink-0 border-b border-slate-800/80 bg-ui-header px-3.5 py-1.5 flex flex-wrap items-center justify-between gap-2">
         {/* Left: Breadcrumb & Tags */}
         <div className="flex items-center gap-2 min-w-[180px] flex-1">
           {activeNote ? (
@@ -251,7 +251,7 @@ export function WorkspaceCenter({
         {/* Right: Mode Switcher */}
         {(activeNote || mode === 'graph') && (
           <div className="flex items-center gap-2 shrink-0">
-            <div className="inline-flex items-center p-0.5 rounded-lg bg-[#090c12] border border-slate-800 text-xs">
+            <div className="inline-flex items-center p-0.5 rounded-lg bg-ui-input border border-slate-800 text-xs">
               {activeNote && (
                 <>
                   <button
@@ -398,7 +398,7 @@ export function WorkspaceCenter({
         ) : mode === 'edit' ? (
           <div className="h-full flex flex-col">
             {/* Editor Toolbar */}
-            <div className="px-4 py-2 border-b border-slate-800/80 bg-[#0d1119] flex items-center justify-between gap-2 shrink-0">
+            <div className="px-4 py-2 border-b border-slate-800/80 bg-ui-panel flex items-center justify-between gap-2 shrink-0">
               <div className="text-[11px] text-slate-400 flex items-center gap-2">
                 <span className="font-mono text-slate-300">{activeNote.path}</span>
                 <span>·</span>
@@ -443,14 +443,14 @@ export function WorkspaceCenter({
               value={draftContent}
               onChange={(e) => setDraftContent(e.target.value)}
               spellCheck={false}
-              className="flex-1 w-full bg-[#090c12] text-slate-100 font-mono text-[13px] leading-relaxed p-5 focus:outline-none resize-none"
+              className="flex-1 w-full bg-ui-input text-slate-100 font-mono text-[length:var(--ui-chat-size)] leading-relaxed p-5 focus:outline-none resize-none"
               placeholder="# Заголовок заметки..."
             />
           </div>
         ) : (
           /* Preview Mode */
           <div className="h-full overflow-y-auto px-6 py-5">
-            <div className="max-w-3xl mx-auto space-y-6">
+            <div className="max-w-[var(--ui-reading-max-w)] mx-auto space-y-6">
               {/* Note Metadata Header */}
               <div className="border-b border-slate-800/80 pb-3 flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -499,7 +499,7 @@ export function WorkspaceCenter({
               <div className="pt-5 border-t border-slate-800/80 space-y-3">
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                   {/* Backlinks */}
-                  <div className="rounded-xl bg-[#0e131c] border border-slate-800/90 p-3">
+                  <div className="rounded-xl bg-ui-header border border-slate-800/90 p-3">
                     <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-300 mb-2">
                       <ArrowLeft className="w-3.5 h-3.5 text-emerald-400" />
                       <span>Обратные ссылки ({activeNote.backlinks.length})</span>
@@ -526,7 +526,7 @@ export function WorkspaceCenter({
                   </div>
 
                   {/* Outgoing Links */}
-                  <div className="rounded-xl bg-[#0e131c] border border-slate-800/90 p-3">
+                  <div className="rounded-xl bg-ui-header border border-slate-800/90 p-3">
                     <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-300 mb-2">
                       <ArrowRight className="w-3.5 h-3.5 text-violet-400" />
                       <span>Исходящие ссылки ({activeNote.outgoing_links.length})</span>
@@ -597,7 +597,7 @@ export function WorkspaceCenter({
                       )}
                     </div>
                     {showContextRules && activeNote.notebook_context.rules_text && (
-                      <pre className="text-[11px] font-mono text-slate-300 bg-[#090c12] border border-slate-800 rounded-lg p-2.5 whitespace-pre-wrap overflow-x-auto">
+                      <pre className="text-[11px] font-mono text-slate-300 bg-ui-input border border-slate-800 rounded-lg p-2.5 whitespace-pre-wrap overflow-x-auto">
                         {activeNote.notebook_context.rules_text}
                       </pre>
                     )}

@@ -106,6 +106,15 @@ def test_legacy_chat_sessions_migrates_notebook_column(tmp_path: Path) -> None:
     assert len(sessions) == 1
     assert sessions[0]["id"] == "old1"
     assert sessions[0]["notebook"] == ""
+    sess_detail = rag.get_session("old1")
+    assert sess_detail is not None
+    assert sess_detail["summary"] == ""
+    assert sess_detail["summary_until_msg_id"] == 0
+    rag.update_session_summary("old1", "Краткая сводка старого чата.", 12)
+    sess_after = rag.get_session("old1")
+    assert sess_after is not None
+    assert sess_after["summary"] == "Краткая сводка старого чата."
+    assert sess_after["summary_until_msg_id"] == 12
 
 
 def test_chunk_markdown_overlap_preserves_word_boundaries() -> None:
@@ -223,4 +232,33 @@ def test_standalone_session_store_and_split_modules(tmp_path: Path):
     assert store.count_user_messages_after(sess["id"], msg["id"]) == 0
     store.clear_pending_delete("Tech/Note.md")
     assert store.get_pending_delete_info("Tech/Note.md") is None
+
+
+def test_rag_stopwords_false_positive_and_sql_scope_only(tmp_path: Path) -> None:
+    vault = VaultManager(tmp_path / "vault")
+    vault.write_note(
+        "Materials/Rare_Earths.md",
+        "# Редкие металлы\n\nПереработка лития и кобальта со значительной маржой на глобальном рынке.",
+    )
+    vault.write_note(
+        "Robotics/Actuators.md",
+        "# Актуаторы\n\nПланетарные редукторы для роботов на заводе и на складе.",
+    )
+    vault.write_note(
+        "Robotics/Sub/Sensors.md",
+        "# Датчики\n\nЛидары для навигации автономных платформ.",
+    )
+
+    rag = RagEngine(tmp_path / "data" / "brain.db", LocalEmbedder(provider="hash"))
+    rag.sync_vault(vault)
+
+    # Stopwords ("со", "и", "на") in an out-of-domain query must not trigger FTS5 false positives
+    ood = rag.search("рецепт украинского борща со сметаной и чесноком", top_k=6)
+    assert ood == []
+
+    # SQL-level scope_only filtering must include folder and subfolder notes while excluding others
+    scoped = rag.search("редукторы и лидары", top_k=6, scope_paths=["Robotics"], scope_only=True)
+    assert scoped
+    assert all(h["note_path"].startswith("Robotics/") for h in scoped)
+    assert all(h["in_scope"] is True for h in scoped)
 

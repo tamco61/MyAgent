@@ -313,6 +313,40 @@ async def test_mcp_author_model_attribution(tmp_path: Path, skills_dir: Path) ->
         )
         assert old_read["author_model"] == "gemini-2.5-pro"
 
+        # write_or_update_note(mode="overwrite") on a new note auto-populates created_at
+        assert "created_at:" in gen_read["content"]
+
+        # get_current_datetime tool returns structured local/UTC date & rejects bad timezones
+        tools = {t.name for t in await server.list_tools()}
+        assert "get_current_datetime" in tools
+
+        dt_local = json.loads(
+            "".join(
+                getattr(c, "text", "")
+                for c in (await server.call_tool("get_current_datetime", {})).content
+            )
+        )
+        assert len(dt_local["date"]) == 10 and dt_local["date"].count("-") == 2
+        assert len(dt_local["time"]) == 8 and dt_local["time"].count(":") == 2
+        assert dt_local["weekday"]
+        assert dt_local["utc_iso"].endswith("Z")
+
+        dt_utc = json.loads(
+            "".join(
+                getattr(c, "text", "")
+                for c in (await server.call_tool("get_current_datetime", {"timezone_name": "UTC"})).content
+            )
+        )
+        assert "UTC" in dt_utc["timezone"]
+
+        dt_bad = json.loads(
+            "".join(
+                getattr(c, "text", "")
+                for c in (await server.call_tool("get_current_datetime", {"timezone_name": "Mars/Olympus"})).content
+            )
+        )
+        assert "error" in dt_bad
+
 
 @pytest.mark.asyncio
 async def test_mcp_save_and_delete_role(tmp_path: Path, skills_dir: Path) -> None:
@@ -404,3 +438,86 @@ async def test_mcp_save_and_delete_role(tmp_path: Path, skills_dir: Path) -> Non
         del_payload = json.loads("".join(getattr(c, "text", "") for c in del_res.content))
         assert del_payload["status"] == "role_deleted"
         assert del_payload["id"] == role_id
+
+
+@pytest.mark.asyncio
+async def test_mcp_read_note_and_list_notes_pagination(tmp_path: Path, skills_dir: Path) -> None:
+    vault_dir = tmp_path / "vault"
+    data_dir = tmp_path / "data"
+    (vault_dir / "Long").mkdir(parents=True)
+
+    # Create 4 small notes for list_notes pagination
+    for i in range(4):
+        (vault_dir / "Long" / f"Item_{i}.md").write_text(f"# Item {i}\n\nShort body {i}.\n", encoding="utf-8")
+
+    # Create a large note > 4000 chars for read_note windowing
+    big_sections = "\n\n".join(
+        f"## Section {i}\n\n" + ("Длинный аналитический текст для проверки пагинации. " * 20)
+        for i in range(6)
+    )
+    (vault_dir / "Long" / "Big_Report.md").write_text(f"# Big Report\n\n{big_sections}\n", encoding="utf-8")
+
+    env = dict(os.environ)
+    env["VAULT_DIR"] = str(vault_dir)
+    env["SKILLS_DIR"] = str(skills_dir)
+    env["DATA_DIR"] = str(data_dir)
+    env["EMBEDDING_PROVIDER"] = "hash"
+
+    async with MCPServerStdio(
+        name="test-pagination-mcp",
+        params={
+            "command": sys.executable,
+            "args": ["-m", "backend.mcp_server"],
+            "cwd": str(ROOT_DIR),
+            "env": env,
+        },
+        client_session_timeout_seconds=20.0,
+    ) as server:
+        page1 = json.loads(
+            "".join(getattr(c, "text", "") for c in (await server.call_tool("list_notes", {"limit": 2, "offset": 0})).content)
+        )
+        assert page1["total_count"] == 5
+        assert page1["count"] == 2
+        assert page1["has_more"] is True
+
+        page3 = json.loads(
+            "".join(getattr(c, "text", "") for c in (await server.call_tool("list_notes", {"limit": 2, "offset": 4})).content)
+        )
+        assert page3["count"] == 1
+        assert page3["has_more"] is False
+
+        # Read windowed note chunks with max_chars=1500
+        chunk1 = json.loads(
+            "".join(
+                getattr(c, "text", "")
+                for c in (
+                    await server.call_tool(
+                        "read_note",
+                        {"note_path": "Long/Big_Report.md", "offset_chars": 0, "max_chars": 1500},
+                    )
+                ).content
+            )
+        )
+        assert chunk1["truncated"] is True
+        assert chunk1["next_offset"] is not None and chunk1["next_offset"] > 0
+        assert "## Section 5" in chunk1["headings"]
+        assert len(chunk1["content"]) <= 1500
+
+        chunk2 = json.loads(
+            "".join(
+                getattr(c, "text", "")
+                for c in (
+                    await server.call_tool(
+                        "read_note",
+                        {
+                            "note_path": "Long/Big_Report.md",
+                            "offset_chars": chunk1["next_offset"],
+                            "max_chars": 40000,
+                        },
+                    )
+                ).content
+            )
+        )
+        assert chunk2["truncated"] is True
+        assert chunk2["next_offset"] is None
+        assert "Section 5" in chunk2["content"]

@@ -19,6 +19,35 @@ from backend.vault import VaultManager, extract_tags, extract_title, parse_front
 TAG_QUERY_RE = re.compile(r'(?:^|\s)#(?:"([^"]+)"|([A-Za-zА-Яа-яЁё0-9_/-]+))', re.UNICODE)
 CYRILLIC_TOKEN_RE = re.compile(r"^[а-яё]+$")
 RU_INFLECTION_ENDINGS = frozenset("аеёийоуыьэюя")
+SHORT_DOMAIN_TOKENS = frozenset({"ai", "ии", "ес", "рф", "цб", "ml", "vr", "ar", "3d", "2d", "iq"})
+STOPWORDS_RU_EN = frozenset(
+    {
+        # Russian stopwords (prepositions, conjunctions, particles, pronouns, question words)
+        "а", "без", "более", "бы", "был", "была", "были", "было", "быть", "в", "вам", "вас",
+        "ведь", "весь", "во", "вот", "всё", "все", "всего", "всех", "вы", "где", "да", "даже",
+        "для", "до", "его", "ее", "её", "если", "есть", "еще", "ещё", "же", "за", "здесь", "и",
+        "из", "или", "им", "их", "к", "как", "какая", "какие", "какой", "когда", "кого", "ком",
+        "кто", "ли", "либо", "между", "меня", "мне", "может", "можно", "мой", "моя", "мы", "на",
+        "над", "надо", "наш", "не", "него", "нее", "неё", "нет", "ни", "них", "но", "ну", "о",
+        "об", "однако", "он", "она", "они", "оно", "от", "очень", "по", "под", "при", "про",
+        "раз", "с", "сам", "свой", "себя", "сейчас", "со", "так", "также", "такой", "там", "те",
+        "тебя", "тем", "теперь", "то", "того", "тоже", "той", "только", "том", "тот", "тут",
+        "ты", "у", "уж", "уже", "хотя", "чего", "чей", "чем", "через", "что", "чтоб", "чтобы",
+        "чуть", "эта", "эти", "это", "этого", "этой", "этом", "этот", "эту", "я",
+        # English stopwords
+        "about", "above", "after", "all", "also", "am", "an", "and", "any", "are", "as", "at",
+        "be", "been", "being", "between", "both", "but", "by", "can", "could", "did", "do",
+        "does", "doing", "down", "during", "each", "few", "for", "from", "further", "had",
+        "has", "have", "having", "he", "her", "here", "hers", "herself", "him", "himself",
+        "his", "how", "i", "if", "in", "into", "is", "it", "its", "itself", "just", "me",
+        "more", "most", "my", "myself", "no", "nor", "not", "now", "of", "off", "on", "once",
+        "only", "or", "other", "our", "ours", "out", "over", "own", "same", "she", "should",
+        "so", "some", "such", "than", "that", "the", "their", "theirs", "them", "then",
+        "there", "these", "they", "this", "those", "through", "to", "too", "under", "until",
+        "up", "very", "was", "we", "were", "what", "when", "where", "which", "while", "who",
+        "whom", "why", "will", "with", "would", "you", "your", "yours",
+    }
+)
 
 __all__ = [
     "CHUNKER_VERSION",
@@ -319,16 +348,20 @@ class RagEngine(SessionStore):
             return all(any(nt == rt or nt.startswith(rt) for nt in low) for rt in required_tags)
 
         with self._connect() as conn:
-            rows = conn.execute(
-                """
+            sql = """
                 SELECT c.id, c.note_path, c.chunk_index, c.heading, c.text, c.embedding,
                        n.title, n.tags_json, n.updated_at
                 FROM chunks c
                 JOIN notes n ON n.path = c.note_path
-                """
-            ).fetchall()
+            """
+            sql_params: list[Any] = []
             if scope_only and scope_list:
-                rows = [r for r in rows if _matches_scope(r["note_path"])]
+                scope_clauses = ["(c.note_path = ? OR substr(c.note_path, 1, ?) = ?)"] * len(scope_list)
+                sql += " WHERE " + " OR ".join(scope_clauses)
+                for sp in scope_list:
+                    sql_params.extend([sp, len(sp) + 1, f"{sp}/"])
+
+            rows = conn.execute(sql, sql_params).fetchall()
 
             row_tags_by_cid: dict[int, list[str]] = {}
             if required_tags:
@@ -408,12 +441,18 @@ class RagEngine(SessionStore):
             sims = mat @ query_vec
             vec_order = np.argsort(-sims)[: max(top_k * 3, 20)]
 
-            # FTS5 keyword search (OR query over tokens + Russian prefix/stem expansion)
+            # FTS5 keyword search (content tokens without stopwords + Russian prefix/stem expansion)
             tokens = TOKEN_RE.findall(effective_query.lower())
+            content_tokens = [
+                t
+                for t in tokens
+                if t not in STOPWORDS_RU_EN and (len(t) >= 3 or t in SHORT_DOMAIN_TOKENS)
+            ]
+            fts_tokens = content_tokens if content_tokens else tokens
             fts_ranked_ids: list[int] = []
-            if tokens:
+            if fts_tokens:
                 fts_terms: list[str] = []
-                for t in tokens[:10]:
+                for t in fts_tokens[:10]:
                     fts_terms.append(f'"{t}"*' if len(t) >= 4 else f'"{t}"')
                     if len(t) >= 5 and CYRILLIC_TOKEN_RE.match(t) and t[-1] in RU_INFLECTION_ENDINGS:
                         fts_terms.append(f'"{t[:-1]}"*')
@@ -433,36 +472,66 @@ class RagEngine(SessionStore):
                 except sqlite3.OperationalError:
                     fts_ranked_ids = []
 
+            vec_sims_map: dict[int, float] = {cid: float(sims[i]) for i, cid in enumerate(ids)}
+
+            # Suppress noisy single-word FTS5 matches on multi-term queries when vector similarity is weak
+            if len(content_tokens) >= 2 and not required_tags and fts_ranked_ids:
+                min_fts_vec_sim = 0.24 if self.embedder.active_backend == "fastembed" else 0.08
+                unique_content_tokens = list(dict.fromkeys(content_tokens[:10]))
+                filtered_fts: list[int] = []
+                for cid in fts_ranked_ids:
+                    if vec_sims_map.get(cid, 0.0) >= min_fts_vec_sim:
+                        filtered_fts.append(cid)
+                        continue
+                    item = chunk_by_id[cid]
+                    haystack = f"{item['heading']} {item['text']}".lower()
+                    matched_terms = 0
+                    for tok in unique_content_tokens:
+                        if tok in haystack:
+                            matched_terms += 1
+                        elif (
+                            len(tok) >= 5
+                            and CYRILLIC_TOKEN_RE.match(tok)
+                            and tok[-1] in RU_INFLECTION_ENDINGS
+                            and tok[:-1] in haystack
+                        ):
+                            matched_terms += 1
+                    if matched_terms >= 2:
+                        filtered_fts.append(cid)
+                fts_ranked_ids = filtered_fts
+
             fts_set = set(fts_ranked_ids)
             tag_matched_cids: set[int] = set()
             if required_tags:
                 tag_matched_cids.update(chunk_by_id.keys())
-            elif tokens:
+            elif fts_tokens:
                 for cid, item in chunk_by_id.items():
                     low_tags = [t.lower() for t in item["tags"]]
                     if any(
                         nt == tok or (len(tok) >= 4 and nt.startswith(tok))
                         for nt in low_tags
-                        for tok in tokens[:10]
+                        for tok in fts_tokens[:10]
                     ):
                         tag_matched_cids.add(cid)
 
-            min_vec_sim = 0.38 if self.embedder.active_backend == "fastembed" else 0.15
+            is_fastembed = self.embedder.active_backend == "fastembed"
+            min_vec_sim = 0.38 if is_fastembed else 0.15
+            vec_weight = 1.25 if is_fastembed else 1.0
+            fts_weight = 0.95 if is_fastembed else 1.15
 
             scores: dict[int, float] = {}
-            vec_sims_map: dict[int, float] = {cid: float(sims[i]) for i, cid in enumerate(ids)}
             for rank_idx, arr_idx in enumerate(vec_order):
                 cid = ids[int(arr_idx)]
                 sim_val = float(sims[int(arr_idx)])
                 if sim_val >= min_vec_sim or cid in fts_set or cid in tag_matched_cids:
-                    scores[cid] = scores.get(cid, 0.0) + 1.0 / (60.0 + rank_idx + 1)
+                    scores[cid] = scores.get(cid, 0.0) + vec_weight / (60.0 + rank_idx + 1)
 
             for rank_idx, cid in enumerate(fts_ranked_ids):
-                scores[cid] = scores.get(cid, 0.0) + 1.15 / (60.0 + rank_idx + 1)
+                scores[cid] = scores.get(cid, 0.0) + fts_weight / (60.0 + rank_idx + 1)
 
             if not required_tags:
                 for cid in tag_matched_cids:
-                    scores[cid] = scores.get(cid, 0.0) + 1.15 / 61.0
+                    scores[cid] = scores.get(cid, 0.0) + fts_weight / 61.0
 
             # Soft focus boost if specific notes/folders are checked in sidebar (when not strict scope_only)
             if scope_list and not scope_only:

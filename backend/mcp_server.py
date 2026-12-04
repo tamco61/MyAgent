@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from mcp.server.mcpserver import MCPServer
 
@@ -40,6 +42,31 @@ mcp = MCPServer(
 )
 
 
+_LAST_SYNC_SIG: tuple[tuple[str, int, int], ...] | None = None
+_HEADING_LINE_RE = re.compile(r"^#{1,3}\s+.+$")
+
+
+def _dumps(payload: Any) -> str:
+    """Serialize MCP tool responses compactly without pretty-print whitespace overhead."""
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def _sync_if_stale() -> None:
+    """Run incremental RAG sync only when vault file stat signatures changed."""
+    global _LAST_SYNC_SIG
+    sig = _VAULT.vault_stat_signature()
+    if _LAST_SYNC_SIG is None or sig != _LAST_SYNC_SIG:
+        _RAG.sync_vault(_VAULT)
+        _LAST_SYNC_SIG = _VAULT.vault_stat_signature()
+
+
+def _refresh_sync_sig(full_sync_completed: bool = False) -> None:
+    """Update cached vault stat signature after single-note or full-vault mutations."""
+    global _LAST_SYNC_SIG
+    if full_sync_completed or _LAST_SYNC_SIG is not None:
+        _LAST_SYNC_SIG = _VAULT.vault_stat_signature()
+
+
 def _current_author_model() -> str | None:
     """Return normalized active LLM model name for the current turn, or None."""
     info = _RAG.get_active_model()
@@ -47,15 +74,58 @@ def _current_author_model() -> str | None:
     return clean or None
 
 
+_RU_WEEKDAYS = ("понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
+_EN_WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+
+
+@mcp.tool()
+def get_current_datetime(
+    timezone_name: Annotated[
+        str,
+        "Optional IANA timezone (e.g. 'Europe/Moscow', 'UTC'); leave empty for local system time",
+    ] = "",
+) -> str:
+    """Return the exact current date, time, weekday, and timezone so dates are never guessed."""
+    tz_clean = timezone_name.strip()
+    try:
+        now = datetime.now(ZoneInfo(tz_clean)) if tz_clean else datetime.now().astimezone()
+    except ZoneInfoNotFoundError:
+        return json.dumps({"error": f"Unknown timezone: {tz_clean!r}"}, ensure_ascii=False)
+
+    offset_raw = now.strftime("%z")
+    offset_fmt = f"{offset_raw[:3]}:{offset_raw[3:]}" if len(offset_raw) == 5 else offset_raw
+    tz_label = now.tzname() or "local"
+    tz_display = f"{tz_label} ({offset_fmt})" if offset_fmt else tz_label
+
+    return _dumps(
+        {
+            "date": now.strftime("%Y-%m-%d"),
+            "time": now.strftime("%H:%M:%S"),
+            "iso": now.isoformat(timespec="seconds"),
+            "weekday": _RU_WEEKDAYS[now.weekday()],
+            "weekday_en": _EN_WEEKDAYS[now.weekday()],
+            "timezone": tz_display,
+            "utc_iso": now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "unix_timestamp": int(now.timestamp()),
+        }
+    )
+
+
 @mcp.tool()
 def list_notes(
     folder: Annotated[str, "Optional subfolder prefix to filter notes, e.g. 'Robotics'"] = "",
+    limit: Annotated[int, "Maximum number of notes to return per page (1-200)"] = 50,
+    offset: Annotated[int, "Pagination offset into the sorted notes list"] = 0,
 ) -> str:
-    """List notes in the local Markdown vault with titles, tags, and word counts."""
+    """List notes in the local Markdown vault with titles, tags, and word counts (paginated)."""
     notes = _VAULT.list_notes(include_context=False)
     prefix = folder.strip().strip("/").lower()
     if prefix:
-        notes = [n for n in notes if n["folder"].lower().startswith(prefix)]
+        notes = [n for n in notes if n["folder"].lower() == prefix or n["folder"].lower().startswith(f"{prefix}/")]
+    lim = max(1, min(int(limit), 200))
+    off = max(0, int(offset))
+    total = len(notes)
+    page = notes[off : off + lim]
     summary = [
         {
             "path": n["path"],
@@ -64,9 +134,18 @@ def list_notes(
             "tags": n["tags"],
             "word_count": n["word_count"],
         }
-        for n in notes
+        for n in page
     ]
-    return json.dumps({"count": len(summary), "notes": summary}, ensure_ascii=False, indent=2)
+    return _dumps(
+        {
+            "total_count": total,
+            "count": len(summary),
+            "offset": off,
+            "limit": lim,
+            "has_more": (off + len(summary)) < total,
+            "notes": summary,
+        }
+    )
 
 
 @mcp.tool()
@@ -78,31 +157,65 @@ def search_vault(
 ) -> str:
     """Search across notes and imported long chats using hybrid semantic + FTS5 RAG."""
     k = max(1, min(int(top_k), 12))
-    # Ensure index reflects any manual disk edits
-    _RAG.sync_vault(_VAULT)
+    _sync_if_stale()
     hits = _RAG.search(query=query, top_k=k, scope_paths=scope_paths or None, scope_only=scope_only)
-    return json.dumps({"query": query, "hits": hits}, ensure_ascii=False, indent=2)
+    return _dumps({"query": query, "hits": hits})
 
 
 @mcp.tool()
 def read_note(
     note_path: Annotated[str, "Relative path of the note inside vault, e.g. 'Robotics/Humanoid_Actuators_Chat.md'"],
+    offset_chars: Annotated[int, "Character offset to start reading from (for large notes)"] = 0,
+    max_chars: Annotated[int, "Maximum characters to return per call (1000-40000)"] = 14000,
 ) -> str:
-    """Read the full Markdown content, tags, outgoing links, and backlinks of a note."""
+    """Read Markdown content (windowed for huge notes), tags, outgoing links, and backlinks of a note."""
     try:
         note = _VAULT.read_note(note_path)
     except (FileNotFoundError, ValueError) as exc:
-        return json.dumps({"error": str(exc)}, ensure_ascii=False)
-    payload = {
+        return _dumps({"error": str(exc)})
+
+    full_content = str(note["content"])
+    total_chars = len(full_content)
+    off = max(0, int(offset_chars))
+    cap = max(1000, min(int(max_chars), 40000))
+
+    if off >= total_chars:
+        sliced = ""
+        truncated = total_chars > 0 and off > 0
+        next_offset = None
+    else:
+        end = min(total_chars, off + cap)
+        if end < total_chars:
+            search_start = off + int((end - off) * 0.85)
+            nl = full_content.rfind("\n", search_start, end + 1)
+            if nl != -1 and nl > off:
+                end = nl
+        sliced = full_content[off:end]
+        truncated = off > 0 or end < total_chars
+        next_offset = end if end < total_chars else None
+
+    payload: dict[str, Any] = {
         "path": note["path"],
         "title": note["title"],
         "tags": note["tags"],
         "author_model": note.get("author_model"),
         "outgoing_links": note["outgoing_links"],
         "backlinks": note["backlinks"],
-        "content": note["content"],
+        "content": sliced,
+        "truncated": truncated,
+        "total_chars": total_chars,
     }
-    return json.dumps(payload, ensure_ascii=False, indent=2)
+    if truncated:
+        headings = [
+            line.strip()
+            for line in full_content.splitlines()
+            if _HEADING_LINE_RE.match(line.strip())
+        ][:30]
+        payload["offset_chars"] = off
+        payload["returned_chars"] = len(sliced)
+        payload["next_offset"] = next_offset
+        payload["headings"] = headings
+    return _dumps(payload)
 
 
 @mcp.tool()
@@ -113,9 +226,9 @@ def get_note_connections(
     try:
         note = _VAULT.read_note(note_path)
     except (FileNotFoundError, ValueError) as exc:
-        return json.dumps({"error": str(exc)}, ensure_ascii=False)
+        return _dumps({"error": str(exc)})
 
-    _RAG.sync_vault(_VAULT)
+    _sync_if_stale()
     _, edges = _VAULT.build_wikilink_graph()
     existing = {(e["source"], e["target"]) for e in edges}
     bridges = [
@@ -123,16 +236,14 @@ def get_note_connections(
         for b in _RAG.get_semantic_bridges(existing_pairs=existing, threshold=0.35, max_per_note=4)
         if b["source"] == note["path"] or b["target"] == note["path"]
     ]
-    return json.dumps(
+    return _dumps(
         {
             "path": note["path"],
             "title": note["title"],
             "outgoing_links": note["outgoing_links"],
             "backlinks": note["backlinks"],
             "semantic_bridges": bridges,
-        },
-        ensure_ascii=False,
-        indent=2,
+        }
     )
 
 
@@ -160,8 +271,12 @@ def write_or_update_note(
             )
         author_model = _current_author_model()
         if mode_norm in ("overwrite", "replace"):
+            is_new = not _VAULT.resolve_path(note_path).is_file()
             fm, body = parse_frontmatter(content)
             changed = False
+            if is_new and not fm.get("created_at"):
+                fm["created_at"] = datetime.now().astimezone().strftime("%Y-%m-%d")
+                changed = True
             if tags and not normalize_tags(fm.get("tags")):
                 clean_tags = normalize_tags(tags)
                 if clean_tags:
@@ -182,15 +297,14 @@ def write_or_update_note(
                 author_model=author_model,
             )
         _RAG.sync_single_note(_VAULT, note["path"])
-        return json.dumps(
+        _refresh_sync_sig()
+        return _dumps(
             {
                 "status": "saved_and_indexed",
                 "path": note["path"],
                 "title": note["title"],
                 "word_count": note["word_count"],
-            },
-            ensure_ascii=False,
-            indent=2,
+            }
         )
     except ValueError as exc:
         return json.dumps({"error": str(exc)}, ensure_ascii=False)
@@ -244,6 +358,7 @@ def batch_update_tags(
 
     if updated:
         _RAG.sync_vault(_VAULT)
+        _refresh_sync_sig(full_sync_completed=True)
 
     payload: dict[str, Any] = {
         "status": "tags_updated" if updated else "error",
@@ -253,7 +368,7 @@ def batch_update_tags(
     }
     if not updated:
         payload["error"] = errors[0]["error"] if errors else "No notes were updated."
-    return json.dumps(payload, ensure_ascii=False, indent=2)
+    return _dumps(payload)
 
 
 @mcp.tool()
@@ -309,7 +424,7 @@ def save_chat_message_to_note(
                 )
                 meta_fm: dict[str, object] = {
                     "title": first_h1 or stem_title,
-                    "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+                    "created_at": datetime.now().astimezone().strftime("%Y-%m-%d"),
                 }
                 if tags:
                     meta_fm["tags"] = tags
@@ -319,16 +434,15 @@ def save_chat_message_to_note(
             note = _VAULT.write_note(note_path, final_md)
 
         _RAG.sync_single_note(_VAULT, note["path"])
-        return json.dumps(
+        _refresh_sync_sig()
+        return _dumps(
             {
                 "status": "saved_and_indexed",
                 "path": note["path"],
                 "title": note["title"],
                 "word_count": note["word_count"],
                 "source_message_id": msg["id"],
-            },
-            ensure_ascii=False,
-            indent=2,
+            }
         )
     except ValueError as exc:
         return json.dumps({"error": str(exc)}, ensure_ascii=False)
@@ -361,7 +475,7 @@ def delete_note(
 
     if not confirm:
         _RAG.set_pending_delete(note["path"], current_user_msg_id, current_session_id)
-        return json.dumps(
+        return _dumps(
             {
                 "status": "confirmation_required",
                 "path": note["path"],
@@ -372,15 +486,13 @@ def delete_note(
                     "STOP HERE. Do NOT call delete_note again in this turn. "
                     "Show this note to the user and wait for their NEXT message confirming deletion."
                 ),
-            },
-            ensure_ascii=False,
-            indent=2,
+            }
         )
 
     pending_info = _RAG.get_pending_delete_info(note["path"])
     if pending_info is None:
         _RAG.set_pending_delete(note["path"], current_user_msg_id, current_session_id)
-        return json.dumps(
+        return _dumps(
             {
                 "status": "blocked_no_preview",
                 "path": note["path"],
@@ -391,16 +503,14 @@ def delete_note(
                     "Deletion blocked: you must preview the note and ask the user to "
                     "confirm in their NEXT message before deleting."
                 ),
-            },
-            ensure_ascii=False,
-            indent=2,
+            }
         )
 
     pending_id = int(pending_info["msg_id"])
     pending_session = str(pending_info.get("session_id") or "")
     if pending_session and current_session_id and pending_session != current_session_id:
         _RAG.set_pending_delete(note["path"], current_user_msg_id, current_session_id)
-        return json.dumps(
+        return _dumps(
             {
                 "status": "blocked_no_preview",
                 "path": note["path"],
@@ -411,13 +521,11 @@ def delete_note(
                     "Deletion blocked: pending confirmation belonged to a different chat session. "
                     "Preview again and wait for confirmation in this chat."
                 ),
-            },
-            ensure_ascii=False,
-            indent=2,
+            }
         )
 
     if current_user_msg_id <= pending_id:
-        return json.dumps(
+        return _dumps(
             {
                 "status": "blocked_same_turn",
                 "path": note["path"],
@@ -425,14 +533,12 @@ def delete_note(
                     "Deletion blocked: cannot confirm in the same turn. Stop calling tools, "
                     "ask the user to confirm, and wait for their NEXT message."
                 ),
-            },
-            ensure_ascii=False,
-            indent=2,
+            }
         )
 
     if current_session_id and _RAG.count_user_messages_after(current_session_id, pending_id) > 1:
         _RAG.set_pending_delete(note["path"], current_user_msg_id, current_session_id)
-        return json.dumps(
+        return _dumps(
             {
                 "status": "blocked_no_preview",
                 "path": note["path"],
@@ -443,24 +549,21 @@ def delete_note(
                     "Deletion blocked: confirmation expired after subsequent turns. "
                     "Ask the user to confirm again before deleting."
                 ),
-            },
-            ensure_ascii=False,
-            indent=2,
+            }
         )
 
     try:
         trashed = _VAULT.trash_note(note["path"])
         _RAG.clear_pending_delete(note["path"])
         _RAG.sync_single_note(_VAULT, note["path"])
-        return json.dumps(
+        _refresh_sync_sig()
+        return _dumps(
             {
                 "status": "moved_to_trash",
                 "original_path": trashed["original_path"],
                 "trash_path": trashed["trash_path"],
                 "recoverable": True,
-            },
-            ensure_ascii=False,
-            indent=2,
+            }
         )
     except (FileNotFoundError, ValueError) as exc:
         return json.dumps({"error": str(exc)}, ensure_ascii=False)
@@ -475,14 +578,13 @@ def restore_note(
     try:
         restored = _VAULT.restore_note(trash_path, target_path=target_path or None)
         _RAG.sync_single_note(_VAULT, restored["path"])
-        return json.dumps(
+        _refresh_sync_sig()
+        return _dumps(
             {
                 "status": "restored_and_indexed",
                 "path": restored["path"],
                 "title": restored["title"],
-            },
-            ensure_ascii=False,
-            indent=2,
+            }
         )
     except (FileNotFoundError, ValueError) as exc:
         return json.dumps({"error": str(exc)}, ensure_ascii=False)
@@ -496,16 +598,9 @@ def create_notebook(
     """Create a new notebook (folder) inside the vault and optionally initialize _context.md rules."""
     try:
         created = _VAULT.create_notebook(folder_path, instructions=instructions)
-        return json.dumps(
-            {
-                "status": "notebook_ready",
-                **created,
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
+        return _dumps({"status": "notebook_ready", **created})
     except ValueError as exc:
-        return json.dumps({"error": str(exc)}, ensure_ascii=False)
+        return _dumps({"error": str(exc)})
 
 
 @mcp.tool()
@@ -531,7 +626,7 @@ def delete_notebook(
 
     if not confirm:
         _RAG.set_pending_delete(pending_key, current_user_msg_id, current_session_id)
-        return json.dumps(
+        return _dumps(
             {
                 "status": "confirmation_required",
                 "path": info["path"],
@@ -542,15 +637,13 @@ def delete_notebook(
                     "STOP HERE. Do NOT call delete_notebook again in this turn. "
                     "Show the user this notebook and the count/list of notes inside, and wait for their NEXT message confirming deletion."
                 ),
-            },
-            ensure_ascii=False,
-            indent=2,
+            }
         )
 
     pending_info = _RAG.get_pending_delete_info(pending_key)
     if pending_info is None:
         _RAG.set_pending_delete(pending_key, current_user_msg_id, current_session_id)
-        return json.dumps(
+        return _dumps(
             {
                 "status": "blocked_no_preview",
                 "path": info["path"],
@@ -561,16 +654,14 @@ def delete_notebook(
                     "Deletion blocked: you must preview the notebook and ask the user to "
                     "confirm in their NEXT message before deleting."
                 ),
-            },
-            ensure_ascii=False,
-            indent=2,
+            }
         )
 
     pending_id = int(pending_info["msg_id"])
     pending_session = str(pending_info.get("session_id") or "")
     if pending_session and current_session_id and pending_session != current_session_id:
         _RAG.set_pending_delete(pending_key, current_user_msg_id, current_session_id)
-        return json.dumps(
+        return _dumps(
             {
                 "status": "blocked_no_preview",
                 "path": info["path"],
@@ -581,13 +672,11 @@ def delete_notebook(
                     "Deletion blocked: pending confirmation belonged to a different chat session. "
                     "Preview again and wait for confirmation in this chat."
                 ),
-            },
-            ensure_ascii=False,
-            indent=2,
+            }
         )
 
     if current_user_msg_id <= pending_id:
-        return json.dumps(
+        return _dumps(
             {
                 "status": "blocked_same_turn",
                 "path": info["path"],
@@ -595,14 +684,12 @@ def delete_notebook(
                     "Deletion blocked: cannot confirm in the same turn. Stop calling tools, "
                     "ask the user to confirm, and wait for their NEXT message."
                 ),
-            },
-            ensure_ascii=False,
-            indent=2,
+            }
         )
 
     if current_session_id and _RAG.count_user_messages_after(current_session_id, pending_id) > 1:
         _RAG.set_pending_delete(pending_key, current_user_msg_id, current_session_id)
-        return json.dumps(
+        return _dumps(
             {
                 "status": "blocked_no_preview",
                 "path": info["path"],
@@ -613,25 +700,22 @@ def delete_notebook(
                     "Deletion blocked: confirmation expired after subsequent turns. "
                     "Ask the user to confirm again before deleting."
                 ),
-            },
-            ensure_ascii=False,
-            indent=2,
+            }
         )
 
     try:
         trashed = _VAULT.trash_notebook(info["path"])
         _RAG.clear_pending_delete(pending_key)
         _RAG.sync_vault(_VAULT)
-        return json.dumps(
+        _refresh_sync_sig(full_sync_completed=True)
+        return _dumps(
             {
                 "status": "moved_to_trash",
                 "original_path": trashed["original_path"],
                 "trash_path": trashed["trash_path"],
                 "notes_count": trashed["notes_count"],
                 "recoverable": True,
-            },
-            ensure_ascii=False,
-            indent=2,
+            }
         )
     except (FileNotFoundError, ValueError) as exc:
         return json.dumps({"error": str(exc)}, ensure_ascii=False)
@@ -646,13 +730,12 @@ def restore_notebook(
     try:
         restored = _VAULT.restore_notebook(trash_path, target_path=target_path or None)
         _RAG.sync_vault(_VAULT)
-        return json.dumps(
+        _refresh_sync_sig(full_sync_completed=True)
+        return _dumps(
             {
                 "status": "restored_and_indexed",
                 **restored,
-            },
-            ensure_ascii=False,
-            indent=2,
+            }
         )
     except (FileNotFoundError, ValueError) as exc:
         return json.dumps({"error": str(exc)}, ensure_ascii=False)
@@ -666,17 +749,15 @@ def update_notebook_context_rule(
     """Persist a user preference or analytical rule into the notebook's _context.md."""
     try:
         ctx_note = _VAULT.update_notebook_context_rule(target_path, rule)
-        return json.dumps(
+        return _dumps(
             {
                 "status": "context_rule_saved",
                 "context_file": ctx_note["path"],
                 "content": ctx_note["content"],
-            },
-            ensure_ascii=False,
-            indent=2,
+            }
         )
     except ValueError as exc:
-        return json.dumps({"error": str(exc)}, ensure_ascii=False)
+        return _dumps({"error": str(exc)})
 
 
 @mcp.tool()
@@ -691,7 +772,7 @@ def list_skills() -> str:
         }
         for sk in _SKILLS.list_skills()
     ]
-    return json.dumps({"skills": items}, ensure_ascii=False, indent=2)
+    return _dumps({"skills": items})
 
 
 @mcp.tool()
@@ -701,16 +782,14 @@ def get_skill_instructions(
     """Load full instructions of a specialized skill mid-conversation when the user shifts perspectives."""
     sk = _SKILLS.get_skill(skill_id)
     if not sk:
-        return json.dumps({"error": f"Unknown skill: {skill_id}"}, ensure_ascii=False)
-    return json.dumps(
+        return _dumps({"error": f"Unknown skill: {skill_id}"})
+    return _dumps(
         {
             "id": sk.id,
             "name": sk.name,
             "description": sk.description,
             "instructions": sk.instructions,
-        },
-        ensure_ascii=False,
-        indent=2,
+        }
     )
 
 
@@ -728,14 +807,13 @@ def save_role(
     clean_id = role_id.strip()
     existing_sk = _SKILLS.get_skill(clean_id) if clean_id else None
     if existing_sk and existing_sk.is_fallback:
-        return json.dumps(
+        return _dumps(
             {
                 "error": (
                     "Базовую роль нельзя изменять через инструмент агента. "
                     "Отредактируйте её вручную в настройках ролей."
                 )
-            },
-            ensure_ascii=False,
+            }
         )
     exists = existing_sk is not None
     try:
@@ -749,7 +827,7 @@ def save_role(
             skill_id=clean_id or None,
             must_exist=exists,
         )
-        return json.dumps(
+        return _dumps(
             {
                 "status": "role_updated" if exists else "role_created",
                 "id": sk.id,
@@ -759,12 +837,10 @@ def save_role(
                 "folders": sk.folders,
                 "keywords": sk.keywords,
                 "path": sk.path,
-            },
-            ensure_ascii=False,
-            indent=2,
+            }
         )
     except (ValueError, FileNotFoundError) as exc:
-        return json.dumps({"error": str(exc)}, ensure_ascii=False)
+        return _dumps({"error": str(exc)})
 
 
 @mcp.tool()
@@ -775,10 +851,10 @@ def delete_role(
     try:
         deleted = _SKILLS.delete_skill(role_id)
     except ValueError as exc:
-        return json.dumps({"error": str(exc)}, ensure_ascii=False)
+        return _dumps({"error": str(exc)})
     if not deleted:
-        return json.dumps({"error": f"Роль не найдена: {role_id}"}, ensure_ascii=False)
-    return json.dumps({"status": "role_deleted", "id": role_id}, ensure_ascii=False, indent=2)
+        return _dumps({"error": f"Роль не найдена: {role_id}"})
+    return _dumps({"status": "role_deleted", "id": role_id})
 
 
 if __name__ == "__main__":

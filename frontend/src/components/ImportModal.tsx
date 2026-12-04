@@ -94,7 +94,7 @@ export function ImportModal({ open, folders, onClose, onImport }: ImportModalPro
       }}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
     >
-      <div className="w-full max-w-2xl rounded-2xl bg-[#121722] border border-slate-700/80 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+      <div className="w-full max-w-2xl rounded-2xl bg-ui-elevated border border-slate-700/80 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
         <div className="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between">
           <div className="flex items-center gap-2.5">
             <div className="w-8 h-8 rounded-lg bg-indigo-500/15 border border-indigo-400/30 flex items-center justify-center">
@@ -129,7 +129,7 @@ export function ImportModal({ open, folders, onClose, onImport }: ImportModalPro
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
                 placeholder="Например: Разбор из Gemini"
-                className="w-full px-3 py-2 rounded-lg bg-[#0b0e14] border border-slate-700/80 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+                className="w-full px-3 py-2 rounded-lg bg-ui-canvas border border-slate-700/80 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
               />
             </div>
 
@@ -144,7 +144,7 @@ export function ImportModal({ open, folders, onClose, onImport }: ImportModalPro
                     onChange={(e) => {
                       if (e.target.value !== '__custom__') setFolder(e.target.value);
                     }}
-                    className="px-2.5 py-2 rounded-lg bg-[#0b0e14] border border-slate-700/80 text-xs text-slate-100 focus:outline-none focus:border-indigo-500"
+                    className="px-2.5 py-2 rounded-lg bg-ui-canvas border border-slate-700/80 text-xs text-slate-100 focus:outline-none focus:border-indigo-500"
                   >
                     <option value="">Корень Vault</option>
                     {mergedFolders.map((f) => (
@@ -160,7 +160,7 @@ export function ImportModal({ open, folders, onClose, onImport }: ImportModalPro
                   value={folder}
                   onChange={(e) => setFolder(e.target.value)}
                   placeholder="Папка (необязательно)"
-                  className="flex-1 min-w-0 px-3 py-2 rounded-lg bg-[#0b0e14] border border-slate-700/80 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+                  className="flex-1 min-w-0 px-3 py-2 rounded-lg bg-ui-canvas border border-slate-700/80 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
                 />
               </div>
             </div>
@@ -175,7 +175,7 @@ export function ImportModal({ open, folders, onClose, onImport }: ImportModalPro
               value={tagsRaw}
               onChange={(e) => setTagsRaw(e.target.value)}
               placeholder="imported-chat, research"
-              className="w-full px-3 py-2 rounded-lg bg-[#0b0e14] border border-slate-700/80 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500 font-mono"
+              className="w-full px-3 py-2 rounded-lg bg-ui-canvas border border-slate-700/80 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500 font-mono"
             />
           </div>
 
@@ -209,7 +209,7 @@ export function ImportModal({ open, folders, onClose, onImport }: ImportModalPro
               placeholder={
                 'Вставьте скопированный чат из Gemini / ChatGPT (например: "You said: ... Gemini said: ...") или JSON-экспорт...'
               }
-              className="w-full px-3 py-2.5 rounded-lg bg-[#0b0e14] border border-slate-700/80 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500 font-mono leading-relaxed resize-y"
+              className="w-full px-3 py-2.5 rounded-lg bg-ui-canvas border border-slate-700/80 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500 font-mono leading-relaxed resize-y"
             />
           </div>
 

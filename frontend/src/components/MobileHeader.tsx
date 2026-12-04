@@ -1,4 +1,4 @@
-import { BrainCircuit, FilePlus2, Import, Network } from 'lucide-react';
+import { BrainCircuit, FilePlus2, Import, Network, Settings } from 'lucide-react';
 import type { MobilePane } from '../hooks/useWorkspaceLayout';
 import type { CenterMode } from '../types';
 
@@ -11,6 +11,7 @@ interface MobileHeaderProps {
   onToggleGraph: () => void;
   onOpenNewNote: () => void;
   onOpenImport: () => void;
+  onOpenSettings: () => void;
 }
 
 export function MobileHeader({
@@ -22,11 +23,12 @@ export function MobileHeader({
   onToggleGraph,
   onOpenNewNote,
   onOpenImport,
+  onOpenSettings,
 }: MobileHeaderProps) {
   const graphOpen = centerMode === 'graph';
 
   return (
-    <header className="lg:hidden shrink-0 border-b border-slate-800/90 bg-[#0f131c]/95 backdrop-blur z-30">
+    <header className="lg:hidden shrink-0 border-b border-slate-800/90 bg-ui-header/95 backdrop-blur z-30">
       {/* Row 1: Brand & Quick Actions */}
       <div className="px-3 py-1.5 flex items-center justify-between gap-2 border-b border-slate-800/60">
         <div className="flex items-center gap-2 shrink-0">
@@ -72,11 +74,21 @@ export function MobileHeader({
             <Import className="w-3.5 h-3.5" />
             <span className="hidden sm:inline">Импорт чата</span>
           </button>
+
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            title="Настройки"
+            aria-label="Настройки"
+            className="inline-flex items-center justify-center p-1.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 border border-slate-700/80 text-slate-300 hover:text-slate-100 transition cursor-pointer"
+          >
+            <Settings className="w-3.5 h-3.5" />
+          </button>
         </div>
       </div>
 
       {/* Row 2: Pane Switcher */}
-      <div className="px-3 py-1.5 flex gap-1.5 text-xs bg-[#0e131c]">
+      <div className="px-3 py-1.5 flex gap-1.5 text-xs bg-ui-header">
         <button
           type="button"
           onClick={() => onSelectPane('sidebar')}

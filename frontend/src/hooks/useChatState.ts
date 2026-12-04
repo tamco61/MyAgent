@@ -32,6 +32,7 @@ export function normalizeStoredMessages(items: StoredChatMessage[]): ChatMessage
     isError: Boolean(m.meta?.error),
     provider: m.meta?.provider,
     model: m.meta?.model,
+    usage: m.meta?.usage,
     created_at: m.created_at,
   }));
 }
@@ -314,7 +315,13 @@ export function useChatState({
             enable_web: enableWeb,
           },
           (ev) => {
-            if (ev.type === 'specialization') {
+            if (ev.type === 'compaction') {
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === assistantMsgId ? { ...m, compacting: ev.status === 'running' } : m
+                )
+              );
+            } else if (ev.type === 'specialization') {
               setSpecialization({
                 active_skills: ev.active_skills,
                 notebook_rules: ev.notebook_rules,
@@ -328,7 +335,9 @@ export function useChatState({
             } else if (ev.type === 'token') {
               setMessages((prev) =>
                 prev.map((m) =>
-                  m.id === assistantMsgId ? { ...m, content: m.content + ev.delta } : m
+                  m.id === assistantMsgId
+                    ? { ...m, compacting: false, content: m.content + ev.delta }
+                    : m
                 )
               );
             } else if (ev.type === 'tool_call') {
@@ -406,6 +415,8 @@ export function useChatState({
                         active_skills: ev.active_skills,
                         provider: ev.provider ?? m.provider,
                         model: ev.model ?? m.model,
+                        usage: ev.usage ?? m.usage,
+                        compacting: false,
                         isStreaming: false,
                       }
                     : m
@@ -420,6 +431,7 @@ export function useChatState({
                         id: ev.message_id ?? m.id,
                         content: ev.message,
                         isError: true,
+                        compacting: false,
                         isStreaming: false,
                       }
                     : m

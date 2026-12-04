@@ -51,7 +51,9 @@ class SessionStore:
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL,
                     active_notes_json TEXT NOT NULL DEFAULT '[]',
-                    notebook TEXT NOT NULL DEFAULT ''
+                    notebook TEXT NOT NULL DEFAULT '',
+                    summary TEXT NOT NULL DEFAULT '',
+                    summary_until_msg_id INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS chat_messages (
@@ -70,6 +72,12 @@ class SessionStore:
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(chat_sessions)").fetchall()}
             if "notebook" not in cols:
                 conn.execute("ALTER TABLE chat_sessions ADD COLUMN notebook TEXT NOT NULL DEFAULT ''")
+            if "summary" not in cols:
+                conn.execute("ALTER TABLE chat_sessions ADD COLUMN summary TEXT NOT NULL DEFAULT ''")
+            if "summary_until_msg_id" not in cols:
+                conn.execute(
+                    "ALTER TABLE chat_sessions ADD COLUMN summary_until_msg_id INTEGER NOT NULL DEFAULT 0"
+                )
 
     def _get_meta(self, conn: sqlite3.Connection, key: str) -> str | None:
         row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
@@ -192,7 +200,8 @@ class SessionStore:
         with self._connect() as conn:
             row = conn.execute(
                 """
-                SELECT id, title, created_at, updated_at, active_notes_json, notebook
+                SELECT id, title, created_at, updated_at, active_notes_json, notebook,
+                       summary, summary_until_msg_id
                 FROM chat_sessions
                 WHERE id = ?
                 """,
@@ -205,9 +214,19 @@ class SessionStore:
             "title": row["title"],
             "notebook": row["notebook"] or "",
             "active_notes": json.loads(row["active_notes_json"] or "[]"),
+            "summary": row["summary"] or "",
+            "summary_until_msg_id": int(row["summary_until_msg_id"] or 0),
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
+
+    def update_session_summary(self, session_id: str, summary: str, until_msg_id: int) -> None:
+        """Persist incremental rolling summary and covered message boundary for a chat session."""
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE chat_sessions SET summary = ?, summary_until_msg_id = ? WHERE id = ?",
+                (summary.strip(), int(until_msg_id), session_id),
+            )
 
     def get_session_messages(self, session_id: str) -> list[dict[str, Any]]:
         with self._connect() as conn:

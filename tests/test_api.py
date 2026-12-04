@@ -153,8 +153,29 @@ def test_api_end_to_end_without_llm_key(tmp_path: Path, skills_dir: Path) -> Non
         assert cloudru_resp.json()["provider"] == "cloudru"
         assert cloudru_resp.json()["base_url"] == "https://foundation-models.api.cloud.ru/v1"
         assert cloudru_resp.json()["configured"] is True
+        cloudru_presets = {p["id"]: p for p in cloudru_resp.json()["presets"]}
+        assert isinstance(cloudru_presets["cloudru"]["configured"], bool)
+        assert cloudru_presets["cloudru"]["configured"] is True
+        cloudru_masked = cloudru_resp.json()["masked_key"]
 
         # Switch to unconfigured custom provider to verify graceful SSE error handling
+        prov = client.post("/api/provider", json={"provider": "custom", "base_url": "", "api_key": "", "model": "test"})
+        assert prov.status_code == 200
+        assert prov.json()["configured"] is False
+        prov_presets = {p["id"]: p for p in prov.json()["presets"]}
+        assert prov_presets["cloudru"]["configured"] is True
+
+        # Switch back to cloudru with only provider + model: previous session key must be preserved
+        cloudru_back = client.post(
+            "/api/provider",
+            json={"provider": "cloudru", "model": "GigaChat/GigaChat-4-708B-A41"},
+        )
+        assert cloudru_back.status_code == 200
+        assert cloudru_back.json()["provider"] == "cloudru"
+        assert cloudru_back.json()["configured"] is True
+        assert cloudru_back.json()["masked_key"] == cloudru_masked
+
+        # Return to unconfigured custom provider for graceful SSE error handling check below
         prov = client.post("/api/provider", json={"provider": "custom", "base_url": "", "api_key": "", "model": "test"})
         assert prov.status_code == 200
         assert prov.json()["configured"] is False
@@ -166,6 +187,18 @@ def test_api_end_to_end_without_llm_key(tmp_path: Path, skills_dir: Path) -> Non
         assert stream.status_code == 200
         assert "specialization" in stream.text
         assert "done" in stream.text
+
+        # Session detail exposes summary fields; manual compact checks missing session (404) & unconfigured provider (400)
+        sess_detail = client.get(f"/api/sessions/{sid}")
+        assert sess_detail.status_code == 200
+        assert sess_detail.json()["summary"] == ""
+        assert sess_detail.json()["summary_until_msg_id"] == 0
+
+        compact_missing = client.post("/api/sessions/nonexistent-id/compact")
+        assert compact_missing.status_code == 404
+
+        compact_unconf = client.post(f"/api/sessions/{sid}/compact")
+        assert compact_unconf.status_code == 400
 
         # Create notebook, add note inside it, verify RAG indexes it, then soft-delete notebook and verify RAG pruning
         nb_create = client.post(
@@ -297,6 +330,89 @@ def test_built_frontend_spa_is_served(tmp_path: Path, skills_dir: Path) -> None:
         trav = client.get("/../../pyproject.toml")
         assert trav.status_code == 200
         assert "Synapse Vault" in trav.text
+
+
+def test_api_author_model_and_strict_notebook_focus(tmp_path: Path, skills_dir: Path) -> None:
+    vault_dir = tmp_path / "vault"
+    data_dir = tmp_path / "data"
+    vault_dir.mkdir(parents=True)
+    (vault_dir / "Robotics").mkdir()
+    (vault_dir / "Robotics" / "_context.md").write_text(
+        "# Robotics\nFocus strictly on actuators and BOM.\n",
+        encoding="utf-8",
+    )
+    (vault_dir / "Economics").mkdir()
+    (vault_dir / "Economics" / "_context.md").write_text(
+        "# Economics\nMacro fiscal rules.\n",
+        encoding="utf-8",
+    )
+    (vault_dir / "Economics" / "NoteB.md").write_text(
+        "# Note B\n\nLegacy unmarked note.\n",
+        encoding="utf-8",
+    )
+
+    cfg = Settings(
+        root_dir=ROOT_DIR,
+        vault_dir=vault_dir,
+        skills_dir=skills_dir,
+        data_dir=data_dir,
+        embedding_provider="hash",
+    )
+    app = create_app(custom_settings=cfg, start_mcp=False)
+    with TestClient(app) as client:
+        # Appending to a new note with author_model stamps normalized model + created_at
+        created = client.post(
+            "/api/vault/note/append",
+            json={
+                "path": "Robotics/Model_Brief.md",
+                "content": "Actuator cost breakdown.",
+                "heading": "Summary",
+                "author_model": "gpt://folder123/yandexgpt-5.1",
+            },
+        )
+        assert created.status_code == 200
+        created_json = created.json()
+        assert created_json["author_model"] == "yandexgpt-5.1"
+        assert "created_at" in (created_json.get("frontmatter") or {})
+
+        # Reading note, vault tree, and graph exposes author_model for new note and None for legacy
+        note_detail = client.get("/api/vault/note", params={"path": "Robotics/Model_Brief.md"}).json()
+        assert note_detail["author_model"] == "yandexgpt-5.1"
+
+        tree_notes = {n["path"]: n for n in client.get("/api/vault/tree").json()["notes"]}
+        assert tree_notes["Robotics/Model_Brief.md"]["author_model"] == "yandexgpt-5.1"
+        assert tree_notes["Economics/NoteB.md"]["author_model"] is None
+
+        graph_nodes = {n["id"]: n for n in client.get("/api/graph").json()["nodes"]}
+        assert graph_nodes["Robotics/Model_Brief.md"]["author_model"] == "yandexgpt-5.1"
+        assert graph_nodes["Economics/NoteB.md"]["author_model"] is None
+
+        # Appending to existing unmarked note must NOT backfill author_model
+        legacy_appended = client.post(
+            "/api/vault/note/append",
+            json={
+                "path": "Economics/NoteB.md",
+                "content": "Additional legacy paragraph.",
+                "author_model": "gemini-2.5-flash",
+            },
+        )
+        assert legacy_appended.status_code == 200
+        assert legacy_appended.json()["author_model"] is None
+
+        # Strict notebook focus in /api/skills/preview ignores open note from another notebook
+        spec = client.post(
+            "/api/skills/preview",
+            json={
+                "query": "Какие ограничения?",
+                "notebook": "Robotics",
+                "active_note": "Economics/NoteB.md",
+            },
+        )
+        assert spec.status_code == 200
+        spec_json = spec.json()
+        assert "Robotics/_context.md" in spec_json["context_files"]
+        assert "Economics/_context.md" not in spec_json["context_files"]
+        assert "Macro fiscal rules." not in spec_json["notebook_rules"]
 
 
 

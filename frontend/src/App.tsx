@@ -17,20 +17,36 @@ import { ImportModal } from './components/ImportModal';
 import { MobileHeader } from './components/MobileHeader';
 import { NewNoteModal } from './components/NewNoteModal';
 import { RoleModal } from './components/RoleModal';
+import { SettingsModal } from './components/settings/SettingsModal';
 import { Sidebar } from './components/Sidebar';
 import { WorkspaceCenter } from './components/WorkspaceCenter';
+import { useAppearance } from './hooks/useAppearance';
 import { useChatState } from './hooks/useChatState';
+import { useModelLibrary } from './hooks/useModelLibrary';
 import { useVaultState } from './hooks/useVaultState';
 import {
   DEFAULT_CHAT_WIDTH,
   DEFAULT_SIDEBAR_WIDTH,
   useWorkspaceLayout,
 } from './hooks/useWorkspaceLayout';
-import type { ProviderStatus, ProviderUpdatePayload, SkillDef } from './types';
+import type {
+  ProviderName,
+  ProviderStatus,
+  ProviderUpdatePayload,
+  SettingsTab,
+  SkillDef,
+} from './types';
 
 export function App() {
   const [provider, setProvider] = useState<ProviderStatus | null>(null);
   const [importOpen, setImportOpen] = useState(false);
+  const [settingsState, setSettingsState] = useState<{
+    open: boolean;
+    tab: SettingsTab;
+    modelProvider: ProviderName | null;
+  }>({ open: false, tab: 'appearance', modelProvider: null });
+  const { appearance, updateAppearance, resetAppearance } = useAppearance();
+  const { savedModels, addModel, removeModel } = useModelLibrary();
   const [newNoteModal, setNewNoteModal] = useState<{
     open: boolean;
     title: string;
@@ -136,6 +152,17 @@ export function App() {
     };
   }, [hydrateChat, hydrateVault, showError]);
 
+  const openSettings = useCallback(
+    (tab: SettingsTab = 'appearance', opts?: { provider?: ProviderName }) => {
+      setSettingsState({
+        open: true,
+        tab,
+        modelProvider: opts?.provider ?? null,
+      });
+    },
+    []
+  );
+
   const handleUpdateProvider = async (payload: ProviderUpdatePayload) => {
     const updated = await updateProvider(payload);
     setProvider(updated);
@@ -174,17 +201,19 @@ export function App() {
   }, [layout, vault]);
 
   return (
-    <div className="h-screen w-screen overflow-hidden flex flex-col lg:flex-row bg-[#0b0e14] text-slate-100">
+    <div className="h-screen w-screen overflow-hidden flex flex-col lg:flex-row bg-ui-canvas text-slate-100">
       <ActivityRail
         sidebarOpen={layout.sidebarOpen}
         chatOpen={layout.chatOpen}
         graphOpen={vault.centerMode === 'graph'}
+        settingsOpen={settingsState.open}
         syncing={vault.reindexing}
         onToggleSidebar={layout.toggleSidebar}
         onToggleChat={layout.toggleChat}
         onToggleGraph={handleToggleGraph}
         onOpenNewNote={() => setNewNoteModal({ open: true, title: '', folder: '' })}
         onOpenImport={() => setImportOpen(true)}
+        onOpenSettings={() => openSettings()}
         onSyncVault={vault.handleReindex}
       />
 
@@ -197,6 +226,7 @@ export function App() {
         onToggleGraph={handleToggleGraph}
         onOpenNewNote={() => setNewNoteModal({ open: true, title: '', folder: '' })}
         onOpenImport={() => setImportOpen(true)}
+        onOpenSettings={() => openSettings()}
       />
 
       <div
@@ -342,6 +372,7 @@ export function App() {
             messages={chat.messages}
             isStreaming={chat.isStreaming}
             provider={provider}
+            savedModels={savedModels}
             specialization={chat.specialization}
             allSkills={chat.allSkills}
             pinnedSkills={chat.pinnedSkills}
@@ -358,8 +389,7 @@ export function App() {
             onDeleteSession={(id) => void chat.handleDeleteSession(id)}
             onTogglePinSkill={chat.handleTogglePinSkill}
             onClearPinnedSkills={chat.clearPinnedSkills}
-            onCreateRole={() => setRoleModal({ open: true, role: null })}
-            onEditRole={(role) => setRoleModal({ open: true, role })}
+            onOpenSettings={openSettings}
             onToggleWeb={chat.toggleWeb}
             onSendMessage={chat.handleSendMessage}
             onStopStreaming={chat.handleStopStreaming}
@@ -399,6 +429,29 @@ export function App() {
         onClose={() => setRoleModal({ open: false, role: null })}
         onSave={chat.handleSaveRole}
         onDelete={chat.handleDeleteRole}
+      />
+
+      <SettingsModal
+        open={settingsState.open}
+        activeTab={settingsState.tab}
+        initialModelProvider={settingsState.modelProvider}
+        disableEscape={roleModal.open}
+        onTabChange={(tab) => setSettingsState((prev) => ({ ...prev, tab }))}
+        onClose={() => setSettingsState((prev) => ({ ...prev, open: false }))}
+        appearance={appearance}
+        onUpdateAppearance={updateAppearance}
+        onResetAppearance={resetAppearance}
+        allSkills={chat.allSkills}
+        pinnedSkills={chat.pinnedSkills}
+        onTogglePinSkill={chat.handleTogglePinSkill}
+        onCreateRole={() => setRoleModal({ open: true, role: null })}
+        onEditRole={(role) => setRoleModal({ open: true, role })}
+        onDeleteRole={chat.handleDeleteRole}
+        provider={provider}
+        savedModels={savedModels}
+        onUpdateProvider={handleUpdateProvider}
+        onAddSavedModel={addModel}
+        onRemoveSavedModel={removeModel}
       />
 
       {toastError && (

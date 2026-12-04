@@ -12,7 +12,7 @@ import numpy as np
 import yaml
 
 from backend.rag import LocalEmbedder
-from backend.vault import VaultManager, parse_frontmatter
+from backend.vault import VaultManager, extract_tags, extract_title, parse_frontmatter
 
 TOKEN_RE = re.compile(r"[A-Za-zА-Яа-яЁё0-9_-]{2,}", re.UNICODE)
 SKILL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,60}$")
@@ -55,6 +55,7 @@ class SkillRegistry:
     def __init__(self, skills_dir: Path) -> None:
         self.skills_dir = skills_dir.resolve()
         self.skills_dir.mkdir(parents=True, exist_ok=True)
+        self._skill_vec_cache: tuple[str, tuple[str, ...], list[np.ndarray]] | None = None
 
     def list_skills(self) -> list[SkillDefinition]:
         skills: list[SkillDefinition] = []
@@ -238,17 +239,24 @@ class SkillRegistry:
             if not rel.lower().endswith(".md"):
                 continue
             try:
-                note = vault.read_note(rel)
-            except (FileNotFoundError, ValueError):
+                note_file = vault.resolve_path(rel)
+                if not note_file.is_file():
+                    continue
+                canonical_rel = vault.rel_str(note_file)
+                raw_note = note_file.read_text(encoding="utf-8", errors="replace")
+            except ValueError:
                 continue
-            folder = Path(rel).parent.as_posix().lower()
+            fm, body = parse_frontmatter(raw_note)
+            note_title = extract_title(canonical_rel, fm, body)
+            note_tags = extract_tags(fm, body)
+            folder = Path(canonical_rel).parent.as_posix().lower()
             if folder and folder != ".":
                 for part in folder.split("/"):
                     folder_hints.add(part)
-            for t in note["tags"]:
+            for t in note_tags:
                 tag_hints.add(t.lower())
-            snippet = note["body"][:1400].strip()
-            context_snippets.append(f"Note: {note['title']} ({rel})\nTags: {', '.join(note['tags'])}\n{snippet}")
+            snippet = body[:1400].strip()
+            context_snippets.append(f"Note: {note_title} ({canonical_rel})\nTags: {', '.join(note_tags)}\n{snippet}")
 
         combined_text = f"{query}\n\n" + "\n\n".join(context_snippets)
         combined_lower = combined_text.lower()
@@ -259,7 +267,16 @@ class SkillRegistry:
         sem_scores: list[float] = [0.0] * len(all_skills)
         try:
             q_vec = embedder.embed_query(combined_text[:2000])
-            s_vecs = embedder.embed_texts(skill_texts)
+            skill_texts_key = tuple(skill_texts)
+            if (
+                self._skill_vec_cache is not None
+                and self._skill_vec_cache[0] == embedder.signature
+                and self._skill_vec_cache[1] == skill_texts_key
+            ):
+                s_vecs = self._skill_vec_cache[2]
+            else:
+                s_vecs = embedder.embed_texts(skill_texts)
+                self._skill_vec_cache = (embedder.signature, skill_texts_key, s_vecs)
             for idx, sv in enumerate(s_vecs):
                 sem_scores[idx] = float(np.dot(q_vec, sv))
         except Exception:
