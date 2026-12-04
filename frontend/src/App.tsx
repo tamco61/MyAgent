@@ -11,9 +11,10 @@ import {
   listSkills,
   updateProvider,
 } from './api';
+import { ActivityRail } from './components/ActivityRail';
 import { ChatPanel } from './components/ChatPanel';
-import { HeaderBar } from './components/HeaderBar';
 import { ImportModal } from './components/ImportModal';
+import { MobileHeader } from './components/MobileHeader';
 import { NewNoteModal } from './components/NewNoteModal';
 import { RoleModal } from './components/RoleModal';
 import { Sidebar } from './components/Sidebar';
@@ -166,56 +167,30 @@ export function App() {
   }, [layout, vault]);
 
   return (
-    <div className="h-screen w-screen overflow-hidden flex flex-col bg-[#0b0e14] text-slate-100">
-      <HeaderBar
+    <div className="h-screen w-screen overflow-hidden flex flex-col lg:flex-row bg-[#0b0e14] text-slate-100">
+      <ActivityRail
         sidebarOpen={layout.sidebarOpen}
         chatOpen={layout.chatOpen}
         graphOpen={vault.centerMode === 'graph'}
+        syncing={vault.reindexing}
         onToggleSidebar={layout.toggleSidebar}
         onToggleChat={layout.toggleChat}
         onToggleGraph={handleToggleGraph}
         onOpenNewNote={() => setNewNoteModal({ open: true, title: '', folder: '' })}
         onOpenImport={() => setImportOpen(true)}
+        onSyncVault={vault.handleReindex}
       />
 
-      {/* Responsive Pane Switcher on Narrow Screens (<1024px) */}
-      <div className="flex lg:hidden shrink-0 border-b border-slate-800/90 bg-[#0e131c] px-3 py-1.5 gap-1.5 text-xs">
-        <button
-          type="button"
-          onClick={() => layout.setMobilePane('sidebar')}
-          className={`flex-1 py-1 rounded-md font-medium transition cursor-pointer ${
-            layout.mobilePane === 'sidebar'
-              ? 'bg-slate-800 text-slate-100'
-              : 'text-slate-400 hover:text-slate-200'
-          }`}
-        >
-          Vault ({vault.notes.length})
-        </button>
-        {vault.showCenter && (
-          <button
-            type="button"
-            onClick={() => layout.setMobilePane('workspace')}
-            className={`flex-1 py-1 rounded-md font-medium transition cursor-pointer ${
-              layout.mobilePane === 'workspace'
-                ? 'bg-slate-800 text-slate-100'
-                : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            {vault.centerMode === 'graph' ? 'Граф' : 'Заметка'}
-          </button>
-        )}
-        <button
-          type="button"
-          onClick={() => layout.setMobilePane('chat')}
-          className={`flex-1 py-1 rounded-md font-medium transition cursor-pointer ${
-            layout.mobilePane === 'chat'
-              ? 'bg-indigo-600/80 text-white'
-              : 'text-slate-400 hover:text-slate-200'
-          }`}
-        >
-          Чат
-        </button>
-      </div>
+      <MobileHeader
+        notesCount={vault.notes.length}
+        showCenter={vault.showCenter}
+        centerMode={vault.centerMode}
+        mobilePane={layout.mobilePane}
+        onSelectPane={layout.setMobilePane}
+        onToggleGraph={handleToggleGraph}
+        onOpenNewNote={() => setNewNoteModal({ open: true, title: '', folder: '' })}
+        onOpenImport={() => setImportOpen(true)}
+      />
 
       <div
         ref={layout.layoutRef}
@@ -225,7 +200,7 @@ export function App() {
             '--chat-w': `${layout.chatWidth}px`,
           } as CSSProperties
         }
-        className="flex-1 flex min-h-0 overflow-hidden"
+        className="flex-1 flex min-w-0 min-h-0 overflow-hidden"
       >
         <div
           className={`${

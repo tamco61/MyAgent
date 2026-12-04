@@ -158,7 +158,7 @@ export function WorkspaceCenter({
   return (
     <main className="flex-1 min-w-0 flex flex-col bg-[#0b0e14] min-h-0">
       {/* Top Mode & Breadcrumb Bar */}
-      <div className="min-h-11 shrink-0 border-b border-slate-800/90 bg-[#0e131c] px-3.5 py-1.5 flex flex-wrap items-center justify-between gap-2">
+      <div className="min-h-11 shrink-0 border-b border-slate-800/80 bg-[#0e131c] px-3.5 py-1.5 flex flex-wrap items-center justify-between gap-2">
         {/* Left: Breadcrumb & Tags */}
         <div className="flex items-center gap-2 min-w-[180px] flex-1">
           {activeNote ? (
