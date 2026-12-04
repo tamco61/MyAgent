@@ -57,6 +57,7 @@ interface ChatPanelProps {
     path: string;
     content: string;
     heading?: string | null;
+    author_model?: string | null;
   }) => Promise<string>;
 }
 

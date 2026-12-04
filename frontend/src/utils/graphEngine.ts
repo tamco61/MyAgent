@@ -57,6 +57,7 @@ export function syncGraphNodes(
       existing.label = n.label;
       existing.folder = n.folder;
       existing.tags = n.tags;
+      existing.author_model = n.author_model;
       existing.word_count = n.word_count;
       existing.degree = n.degree;
       existing.r = radius;

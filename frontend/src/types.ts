@@ -40,6 +40,7 @@ export interface TreeFileNode {
   title: string;
   tags: string[];
   is_context: boolean;
+  author_model?: string | null;
   word_count: number;
   updated_at: number;
 }
@@ -53,6 +54,7 @@ export interface NoteSummary {
   tags: string[];
   outgoing_raw: string[];
   is_context: boolean;
+  author_model?: string | null;
   word_count: number;
   updated_at: number;
 }
@@ -81,6 +83,7 @@ export interface NoteDetail {
   body: string;
   frontmatter: Record<string, unknown>;
   tags: string[];
+  author_model?: string | null;
   outgoing_links: OutgoingLink[];
   backlinks: Backlink[];
   notebook_context: NotebookContext;
@@ -93,6 +96,7 @@ export interface GraphNode {
   label: string;
   folder: string;
   tags: string[];
+  author_model?: string | null;
   word_count: number;
   degree: number;
 }
@@ -263,6 +267,8 @@ export type ChatStreamEvent =
       tool_calls: ToolCallItem[];
       citations: string[];
       active_skills: ActiveSkill[];
+      provider?: string;
+      model?: string;
     }
   | {
       type: 'error';

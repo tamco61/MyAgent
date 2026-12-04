@@ -23,6 +23,7 @@ interface ChatMessageListProps {
     path: string;
     content: string;
     heading?: string | null;
+    author_model?: string | null;
   }) => Promise<string>;
 }
 
@@ -215,6 +216,7 @@ export function ChatMessageList({
                     ) : (
                       <SaveToNotePopover
                         messageContent={msg.content}
+                        messageModel={msg.model}
                         activeNotePath={activeNotePath}
                         folders={folders}
                         onSave={onSaveToNote}

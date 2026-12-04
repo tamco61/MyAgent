@@ -595,6 +595,7 @@ async def stream_agent_turn(
         }
         return
 
+    rag.set_active_model(provider_cfg["provider"], provider_cfg["model"])
     client, model_name = settings.create_openai_client()
     llm_model = OpenAIChatCompletionsModel(model=model_name, openai_client=client)
 
@@ -723,6 +724,8 @@ async def stream_agent_turn(
             "tool_calls": tool_calls_log,
             "citations": cited_paths,
             "active_skills": specialization["active_skills"],
+            "provider": provider_cfg["provider"],
+            "model": provider_cfg["model"],
         }
 
     except MaxTurnsExceeded:

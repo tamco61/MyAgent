@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   ArrowRight,
   Check,
+  Cpu,
   Edit3,
   Eye,
   FileText,
@@ -471,9 +472,20 @@ export function WorkspaceCenter({
                     </span>
                   )}
                 </div>
-                <span className="text-[11px] text-slate-500">
-                  {activeNote.word_count} слов
-                </span>
+                <div className="flex items-center gap-2 shrink-0">
+                  {activeNote.author_model && (
+                    <span
+                      title={`Составлено моделью: ${activeNote.author_model}`}
+                      className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-cyan-500/10 text-cyan-200 border border-cyan-500/30 font-mono max-w-[260px]"
+                    >
+                      <Cpu className="w-3 h-3 text-cyan-400 shrink-0" />
+                      <span className="truncate">{activeNote.author_model}</span>
+                    </span>
+                  )}
+                  <span className="text-[11px] text-slate-500">
+                    {activeNote.word_count} слов
+                  </span>
+                </div>
               </div>
 
               {/* Markdown Body */}

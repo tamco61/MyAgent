@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from backend.vault import VaultManager
+from backend.vault import VaultManager, format_model_badge
 
 
 def test_vault_crud_wikilinks_and_backlinks(tmp_path: Path) -> None:
@@ -154,3 +154,41 @@ def test_update_note_tags_modes_and_body_preservation(tmp_path: Path) -> None:
 
     with pytest.raises(FileNotFoundError):
         vault.update_note_tags("AI/Missing.md", ["x"])
+
+
+def test_author_model_badge_and_non_backfill_behavior(tmp_path: Path) -> None:
+    assert format_model_badge("gpt://b1g12345/yandexgpt-5.1") == "yandexgpt-5.1"
+    assert format_model_badge("  GigaChat/GigaChat-4-708B-A41 ") == "GigaChat/GigaChat-4-708B-A41"
+    assert format_model_badge("") == ""
+
+    vault = VaultManager(tmp_path / "vault")
+
+    # Existing unmarked note stays unmarked even when appended to
+    vault.write_note("Legacy/Old.md", "# Old Note\n\nHand-written.\n")
+    old_read = vault.read_note("Legacy/Old.md")
+    assert old_read["author_model"] is None
+
+    appended_old = vault.append_to_note(
+        "Legacy/Old.md",
+        "Extra thought.",
+        author_model="gemini-2.5-flash",
+    )
+    assert appended_old["author_model"] is None
+
+    # Brand new note created via append_to_note receives normalized author_model
+    created_new = vault.append_to_note(
+        "AI/Insight.md",
+        "# Insight\n\nGenerated summary.",
+        tags=["ai"],
+        author_model="gpt://folder999/yandexgpt-5.1",
+    )
+    assert created_new["author_model"] == "yandexgpt-5.1"
+
+    notes_meta = {n["path"]: n for n in vault.list_notes(include_context=False)}
+    assert notes_meta["Legacy/Old.md"]["author_model"] is None
+    assert notes_meta["AI/Insight.md"]["author_model"] == "yandexgpt-5.1"
+
+    graph_nodes, _ = vault.build_wikilink_graph()
+    by_id = {n["id"]: n for n in graph_nodes}
+    assert by_id["Legacy/Old.md"]["author_model"] is None
+    assert by_id["AI/Insight.md"]["author_model"] == "yandexgpt-5.1"

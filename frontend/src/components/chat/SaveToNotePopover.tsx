@@ -13,15 +13,22 @@ function suggestHeadingFromContent(content: string): string {
 
 interface SaveToNotePopoverProps {
   messageContent: string;
+  messageModel?: string;
   activeNotePath: string | null;
   folders: string[];
-  onSave: (payload: { path: string; content: string; heading?: string | null }) => Promise<string>;
+  onSave: (payload: {
+    path: string;
+    content: string;
+    heading?: string | null;
+    author_model?: string | null;
+  }) => Promise<string>;
   onOpenNote: (path: string) => void;
   onClose: () => void;
 }
 
 export function SaveToNotePopover({
   messageContent,
+  messageModel,
   activeNotePath,
   folders,
   onSave,
@@ -54,6 +61,7 @@ export function SaveToNotePopover({
         path: targetPath,
         content: messageContent,
         heading: heading.trim() || null,
+        author_model: messageModel || null,
       });
       setSavedPath(finalPath);
     } catch (err) {

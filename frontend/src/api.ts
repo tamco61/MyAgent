@@ -80,6 +80,7 @@ export async function appendNote(payload: {
   content: string;
   heading?: string | null;
   tags?: string[] | null;
+  author_model?: string | null;
 }): Promise<NoteDetail> {
   return requestJson<NoteDetail>('/api/vault/note/append', {
     method: 'POST',

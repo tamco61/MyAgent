@@ -404,6 +404,8 @@ export function useChatState({
                         tool_calls: ev.tool_calls,
                         citations: ev.citations,
                         active_skills: ev.active_skills,
+                        provider: ev.provider ?? m.provider,
+                        model: ev.model ?? m.model,
                         isStreaming: false,
                       }
                     : m
