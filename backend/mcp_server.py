@@ -6,14 +6,14 @@ import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 from mcp.server.mcpserver import MCPServer
 
 from backend.config import Settings
 from backend.rag import LocalEmbedder, RagEngine
 from backend.skills import SkillRegistry
-from backend.vault import VaultManager, dump_frontmatter, parse_frontmatter
+from backend.vault import VaultManager, dump_frontmatter, normalize_tags, parse_frontmatter
 
 _SETTINGS = Settings()
 _VAULT = VaultManager(_SETTINGS.vault_dir)
@@ -145,6 +145,13 @@ def write_or_update_note(
                 ensure_ascii=False,
             )
         if mode_norm in ("overwrite", "replace"):
+            if tags:
+                fm, body = parse_frontmatter(content)
+                if not normalize_tags(fm.get("tags")):
+                    clean_tags = normalize_tags(tags)
+                    if clean_tags:
+                        fm["tags"] = clean_tags
+                        content = dump_frontmatter(fm, body)
             note = _VAULT.write_note(note_path, content)
         else:
             note = _VAULT.append_to_note(
@@ -166,6 +173,66 @@ def write_or_update_note(
         )
     except ValueError as exc:
         return json.dumps({"error": str(exc)}, ensure_ascii=False)
+
+
+@mcp.tool()
+def batch_update_tags(
+    updates: Annotated[
+        list[dict[str, Any]],
+        "List of {'note_path': 'Folder/Note.md', 'tags': ['tag1', 'tag2']} objects to update in a single call",
+    ],
+    mode: Annotated[str, "'replace' (default), 'add', or 'remove'"] = "replace",
+) -> str:
+    """Batch-update YAML frontmatter tags across one or many notes without rewriting note bodies."""
+    raw_updates: Any = updates
+    if isinstance(raw_updates, str):
+        try:
+            raw_updates = json.loads(raw_updates)
+        except Exception as exc:
+            return json.dumps({"status": "error", "error": f"Invalid updates JSON: {exc}"}, ensure_ascii=False)
+
+    if not isinstance(raw_updates, list):
+        return json.dumps({"status": "error", "error": "'updates' must be a list of objects."}, ensure_ascii=False)
+
+    updated: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+    for idx, item in enumerate(raw_updates):
+        if not isinstance(item, dict):
+            errors.append({"note_path": f"[{idx}]", "error": "Entry must be an object with note_path and tags."})
+            continue
+        rel_path = str(item.get("note_path") or item.get("path") or "").strip()
+        raw_tags = item.get("tags")
+        if not rel_path:
+            errors.append({"note_path": f"[{idx}]", "error": "Missing 'note_path'."})
+            continue
+        if raw_tags is None:
+            item_tags: list[str] = []
+        elif isinstance(raw_tags, list):
+            item_tags = [str(t) for t in raw_tags]
+        elif isinstance(raw_tags, str):
+            item_tags = [raw_tags]
+        else:
+            errors.append({"note_path": rel_path, "error": "'tags' must be a list of strings."})
+            continue
+
+        try:
+            note = _VAULT.update_note_tags(rel_path, item_tags, mode=mode)
+            updated.append({"path": note["path"], "tags": note["tags"]})
+        except (FileNotFoundError, ValueError) as exc:
+            errors.append({"note_path": rel_path, "error": str(exc)})
+
+    if updated:
+        _RAG.sync_vault(_VAULT)
+
+    payload: dict[str, Any] = {
+        "status": "tags_updated" if updated else "error",
+        "updated_count": len(updated),
+        "updated": updated,
+        "errors": errors,
+    }
+    if not updated:
+        payload["error"] = errors[0]["error"] if errors else "No notes were updated."
+    return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
 @mcp.tool()

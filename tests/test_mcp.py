@@ -67,7 +67,42 @@ async def test_vault_mcp_stdio_roundtrip(tmp_path: Path, skills_dir: Path) -> No
         assert (vault_dir / "Inbox" / "Saved_Insight.md").is_file()
 
         # Verify next-turn confirmation gate for delete_note + restore_note
-        assert {"delete_note", "restore_note", "save_chat_message_to_note"} <= tool_names
+        assert {"delete_note", "restore_note", "save_chat_message_to_note", "batch_update_tags"} <= tool_names
+
+        # Batch tag update across multiple notes without changing bodies
+        batch_res = await server.call_tool(
+            "batch_update_tags",
+            {
+                "updates": [
+                    {"note_path": "Economics/Supply.md", "tags": ["экономика", "#редкоземы"]},
+                    {"note_path": "Inbox/Saved_Insight.md", "tags": ["инбокс"]},
+                ],
+                "mode": "replace",
+            },
+        )
+        batch_payload = json.loads("".join(getattr(c, "text", "") for c in batch_res.content))
+        assert batch_payload["status"] == "tags_updated"
+        assert batch_payload["updated_count"] == 2
+        assert batch_payload["errors"] == []
+        supply_text = (vault_dir / "Economics" / "Supply.md").read_text(encoding="utf-8")
+        assert "Rare earth refining drives [[Robotics]] cost." in supply_text
+        assert "редкоземы" in supply_text
+
+        # Overwrite mode with explicit tags param must preserve tags in frontmatter
+        ow_res = await server.call_tool(
+            "write_or_update_note",
+            {
+                "note_path": "Inbox/Overwrite_Tagged.md",
+                "content": "# Overwrite Tagged\n\nBody.",
+                "mode": "overwrite",
+                "tags": ["тест", "тег"],
+            },
+        )
+        ow_payload = json.loads("".join(getattr(c, "text", "") for c in ow_res.content))
+        assert ow_payload["status"] == "saved_and_indexed"
+        ow_read = await server.call_tool("read_note", {"note_path": "Inbox/Overwrite_Tagged.md"})
+        ow_read_payload = json.loads("".join(getattr(c, "text", "") for c in ow_read.content))
+        assert ow_read_payload["tags"] == ["тест", "тег"]
 
         preview_res = await server.call_tool(
             "delete_note",

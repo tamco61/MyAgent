@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type CSSProperties } from 'react';
+import { useCallback, useEffect, useMemo, useState, type CSSProperties } from 'react';
 import { AlertCircle, X } from 'lucide-react';
 import {
   createSession,
@@ -56,8 +56,6 @@ export function App() {
   const chat = useChatState({
     activeNotePath: vault.activeNote?.path ?? null,
     activeNotebook: vault.activeNotebook,
-    scopePaths: vault.scopePaths,
-    scopeOnly: vault.scopeOnly,
     refreshVaultTree: vault.refreshVaultTree,
     refreshRagStats: vault.refreshRagStats,
     refreshGraph: vault.refreshGraph,
@@ -65,6 +63,15 @@ export function App() {
     onVaultUpdatedFromStream: vault.handleVaultUpdatedFromStream,
     showError,
   });
+
+  const focusedNotePaths = useMemo(() => {
+    const nb = chat.activeSessionNotebook;
+    if (!nb) return [];
+    const prefix = `${nb}/`;
+    return vault.notes
+      .filter((n) => n.path === nb || n.path.startsWith(prefix))
+      .map((n) => n.path);
+  }, [vault.notes, chat.activeSessionNotebook]);
 
   const layout = useWorkspaceLayout({ showCenter: vault.showCenter });
 
@@ -210,8 +217,7 @@ export function App() {
           <Sidebar
             tree={vault.tree}
             activeNotePath={vault.activeNote?.path ?? null}
-            scopePaths={vault.scopePaths}
-            scopeOnly={vault.scopeOnly}
+            focusedNotebook={chat.activeSessionNotebook}
             searchQuery={vault.searchQuery}
             allTags={vault.allTags}
             ragStats={vault.ragStats}
@@ -221,9 +227,6 @@ export function App() {
               void vault.openNote(path, true);
               layout.setMobilePane('workspace');
             }}
-            onToggleScopePath={vault.handleToggleScopePath}
-            onToggleScopeOnly={vault.handleToggleScopeOnly}
-            onClearScope={vault.handleClearScope}
             onSyncVault={vault.handleReindex}
             onDeleteNotes={vault.handleDeleteNotes}
             onCreateNotebook={vault.handleCreateNotebook}
@@ -271,7 +274,7 @@ export function App() {
                 activeNote={vault.activeNote}
                 noteLoading={vault.noteLoading}
                 notes={vault.notes}
-                scopePaths={vault.scopePaths}
+                scopePaths={focusedNotePaths}
                 citedPaths={chat.citedPaths}
                 graphData={vault.graphData}
                 graphLoading={vault.graphLoading}

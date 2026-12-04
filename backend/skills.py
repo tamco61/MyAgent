@@ -210,11 +210,17 @@ class SkillRegistry:
             }
 
         # Collect paths that represent the user's current notebook focus
-        context_paths: list[str] = []
-        for p in ([active_note] if active_note else []) + list(scope_paths or []):
-            if p and p not in context_paths:
-                context_paths.append(p)
         clean_nb = (notebook or "").strip().strip("/").replace("\\", "/")
+
+        def _in_nb(path: str) -> bool:
+            return path == clean_nb or path.startswith(f"{clean_nb}/")
+
+        context_paths: list[str] = []
+        if active_note and (not clean_nb or _in_nb(active_note)):
+            context_paths.append(active_note)
+        for p in list(scope_paths or []):
+            if p and (not clean_nb or _in_nb(p)) and p not in context_paths:
+                context_paths.append(p)
         if clean_nb and clean_nb not in context_paths:
             context_paths.append(clean_nb)
 

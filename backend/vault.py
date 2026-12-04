@@ -45,6 +45,24 @@ def dump_frontmatter(meta: dict[str, Any], body: str) -> str:
     return f"---\n{yaml_str}\n---\n\n{body_clean}"
 
 
+def normalize_tags(raw_tags: list[str] | str | None) -> list[str]:
+    """Normalize tags: strip whitespace and leading '#', deduplicate case-insensitively."""
+    if not raw_tags:
+        return []
+    items = [t.strip() for t in raw_tags.split(",")] if isinstance(raw_tags, str) else list(raw_tags)
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        clean = str(item).strip().lstrip("#").strip()
+        if not clean:
+            continue
+        low = clean.lower()
+        if low not in seen:
+            seen.add(low)
+            out.append(clean)
+    return out
+
+
 def strip_code_blocks(text: str) -> str:
     """Remove fenced and inline code so tags/links inside code aren't counted."""
     no_fenced = FENCED_CODE_RE.sub("", text)
@@ -439,6 +457,45 @@ class VaultManager:
             body_out = f"{chunk}\n" if h1_first else f"# {title}\n\n{chunk}\n"
             updated = dump_frontmatter(fm, body_out)
 
+        target.write_text(updated, encoding="utf-8")
+        return self.read_note(self.rel_str(target))
+
+    def update_note_tags(
+        self,
+        rel_path: str,
+        tags: list[str],
+        mode: str = "replace",
+    ) -> dict[str, Any]:
+        """Update YAML frontmatter tags for an existing note without touching its Markdown body."""
+        target = self.resolve_path(rel_path)
+        if target.name.startswith("_context"):
+            raise ValueError("Updating tags on _context.md files is blocked.")
+        if not target.is_file():
+            raise FileNotFoundError(f"Note not found: {rel_path}")
+
+        mode_norm = mode.strip().lower()
+        if mode_norm not in ("replace", "add", "remove"):
+            raise ValueError(f"Unsupported tag mode: {mode!r}. Use 'replace', 'add', or 'remove'.")
+
+        raw = target.read_text(encoding="utf-8", errors="replace")
+        fm, body = parse_frontmatter(raw)
+        clean_incoming = normalize_tags(tags)
+        existing_tags = normalize_tags(fm.get("tags"))
+
+        if mode_norm == "replace":
+            next_tags = clean_incoming
+        elif mode_norm == "add":
+            next_tags = normalize_tags([*existing_tags, *clean_incoming])
+        else:
+            remove_set = {t.lower() for t in clean_incoming}
+            next_tags = [t for t in existing_tags if t.lower() not in remove_set]
+
+        if next_tags:
+            fm["tags"] = next_tags
+        else:
+            fm.pop("tags", None)
+
+        updated = dump_frontmatter(fm, body)
         target.write_text(updated, encoding="utf-8")
         return self.read_note(self.rel_str(target))
 

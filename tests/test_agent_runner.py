@@ -126,3 +126,24 @@ async def test_fetch_webpage_blocks_ssrf_loopback_and_private_ips() -> None:
 
     res_meta = json.loads(await _fetch_webpage_impl("http://169.254.169.254/latest/meta-data/"))
     assert "error" in res_meta
+
+
+def test_build_system_instructions_strictly_scopes_to_session_notebook() -> None:
+    sys_msg = _build_system_instructions(
+        specialization={"compiled_instructions": ""},
+        active_note="Economics/B.md",
+        scope_paths=[],
+        scope_only=False,
+        enable_web=False,
+        vault_notes=[
+            {"path": "Robotics/A.md", "title": "Note A"},
+            {"path": "Economics/B.md", "title": "Note B"},
+        ],
+        session_notebook="Robotics",
+    )
+    assert "Robotics/A.md" in sys_msg
+    assert "Economics/B.md" not in sys_msg
+    assert 'scope_paths=["Robotics"]' in sys_msg
+    assert "scope_only=true" in sys_msg
+    assert 'folder="Robotics"' in sys_msg
+    assert "batch_update_tags" in sys_msg

@@ -17,6 +17,7 @@ from urllib.parse import quote, urljoin, urlparse
 
 import httpx
 from agents import Agent, OpenAIChatCompletionsModel, Runner, function_tool, set_tracing_disabled
+from agents.exceptions import MaxTurnsExceeded
 from agents.mcp import MCPServerStdio
 from openai.types.responses import ResponseTextDeltaEvent
 
@@ -433,21 +434,28 @@ def _build_system_instructions(
     session_id: str | None = None,
     session_notebook: str | None = None,
 ) -> str:
+    nb_clean = (session_notebook or "").strip().strip("/").replace("\\", "/")
+    effective_scope = scope_paths if scope_paths else ([nb_clean] if nb_clean else [])
+    effective_scope_only = scope_only if scope_paths else bool(nb_clean)
+
+    def _in_nb(path: str) -> bool:
+        return path == nb_clean or path.startswith(f"{nb_clean}/")
+
     focus_lines = []
     if session_id:
         focus_lines.append(f"- ID текущей сессии чата: `{session_id}`")
-    if session_notebook:
+    if nb_clean:
         focus_lines.append(
-            f"- Диалог привязан к блокноту: `{session_notebook}` (заметки в папке `{session_notebook}/` — приоритетный контекст блокнота)"
+            f"- Диалог строго привязан к блокноту `{nb_clean}`: ищи и опирайся ТОЛЬКО на заметки внутри папки `{nb_clean}/`, не подтягивай заметки из других блокнотов."
         )
-    if active_note:
+    if active_note and (not nb_clean or _in_nb(active_note)):
         focus_lines.append(f"- Сейчас у пользователя открыта заметка: `{active_note}`")
     if scope_paths:
         mode = "ТОЛЬКО по выбранным файлам (scope_only=true)" if scope_only else "с приоритетом на выбранные файлы"
         joined = ", ".join(f"`{p}`" for p in scope_paths)
         focus_lines.append(f"- Выбранный контекст блокнотов ({mode}): {joined}")
-    else:
-        focus_lines.append("- Явный фокус в сайдбаре не выбран: можно обращаться ко всему Vault при наличии релевантных заметок.")
+    elif not nb_clean:
+        focus_lines.append("- Режим общего диалога: можно обращаться ко всему Vault и искать связи между блокнотами.")
 
     if enable_web:
         focus_lines.append("- Включён веб-поиск: для проверки дат, статистики и внешних фактов используй `web_search` / `fetch_webpage`.")
@@ -455,10 +463,30 @@ def _build_system_instructions(
         focus_lines.append("- Веб-поиск выключен: опирайся на заметки в Vault (если есть по теме) и свои знания в аналитическом диалоге.")
 
     scope_hint = ""
-    if scope_paths:
-        scope_hint = f"\nПри вызове `search_vault` передавай `scope_paths={json.dumps(scope_paths, ensure_ascii=False)}` и `scope_only={str(scope_only).lower()}`."
+    if effective_scope:
+        if nb_clean:
+            scope_hint = (
+                f"\nПри вызове `search_vault` обязательно передавай "
+                f"`scope_paths={json.dumps(effective_scope, ensure_ascii=False)}` "
+                f"и `scope_only={str(effective_scope_only).lower()}`, "
+                f"а при вызове `list_notes` — `folder=\"{nb_clean}\"`."
+            )
+        else:
+            scope_hint = (
+                f"\nПри вызове `search_vault` передавай "
+                f"`scope_paths={json.dumps(effective_scope, ensure_ascii=False)}` "
+                f"и `scope_only={str(effective_scope_only).lower()}`."
+            )
 
     notes_list = vault_notes or []
+    if nb_clean:
+        notes_list = [n for n in notes_list if _in_nb(n["path"])]
+        manifest_heading = f"### Оглавление заметок блокнота `{nb_clean}`"
+        empty_manifest = f"*(В блокноте `{nb_clean}` пока нет заметок)*"
+    else:
+        manifest_heading = "### Оглавление заметок в Vault"
+        empty_manifest = "*(Vault пока пуст)*"
+
     if notes_list:
         manifest_items = [
             f"- `{n['path']}` — {n['title']}"
@@ -468,23 +496,23 @@ def _build_system_instructions(
             manifest_items.append(f"- *(и ещё {len(notes_list) - 35} заметок — используй `list_notes` / `search_vault`)*")
         manifest_block = "\n".join(manifest_items)
     else:
-        manifest_block = "*(Vault пока пуст)*"
+        manifest_block = empty_manifest
 
     return f"""Ты — **Synapse**, исследовательско-разговорный агент в локальном пространстве знаний «Obsidian 2.0».
 
 ### Твоя задача
 1. Помогать пользователю глубоко разбираться в сложных темах (политика, экономика, история, IT/робототехника и смежные области), связывать идеи между блокнотами и превращать обсуждения в структурированные знания.
-2. Посмотри на оглавление Vault ниже:
+2. Посмотри на оглавление ниже:
    - Если там **есть заметки по теме вопроса** или пользователь ссылается на свои записи / открытый блокнот — обязательно сначала проверь факты через `search_vault` или `read_note` (не выдумывай содержимое заметок, которые не читал).{scope_hint}
-   - Если тема вопроса **новая и заметок по ней в Vault ещё нет** — не трать шаги на бессмысленный поиск по несвязанным файлам, а сразу веди живую, содержательную беседу в рамках активных навыков (и в конце можешь коротко предложить сохранить разбор в новую заметку).
-3. Если пользователь просит *сохранить уже сгенерированный в этом чате доклад или длинный ответ целиком*, не перепечатывай его вручную — сразу вызови `save_chat_message_to_note(note_path=..., session_id="{session_id or ''}", message_id=...)` (указав нужный `msg_id` из истории или `0` для последнего большого ответа). Для написания нового конспекта или добавления ссылки используй `write_or_update_note` с `[[wikilinks]]`.
+   - Если тема вопроса **новая и заметок по ней ещё нет** — не трать шаги на бессмысленный поиск по несвязанным файлам, а сразу веди живую, содержательную беседу в рамках активных навыков (и в конце можешь коротко предложить сохранить разбор в новую заметку).
+3. Если пользователь просит *сохранить уже сгенерированный в этом чате доклад или длинный ответ целиком*, не перепечатывай его вручную — сразу вызови `save_chat_message_to_note(note_path=..., session_id="{session_id or ''}", message_id=...)` (указав нужный `msg_id` из истории или `0` для последнего большого ответа). Для написания нового конспекта или добавления ссылки используй `write_or_update_note` с `[[wikilinks]]`. Для массового обновления или причёсывания тегов в одной или нескольких заметках (после `list_notes`) **всегда** используй `batch_update_tags` одним пакетным вызовом вместо поштучного `read_note` + `write_or_update_note`.
 4. Для создания блокнотов используй `create_notebook`. Для удаления заметок (`delete_note`) или блокнотов (`delete_notebook`): **никогда** не передавай `confirm=True`, пока пользователь явно не подтвердил удаление конкретных путей. Сначала вызови инструмент с `confirm=False` (или перечисли точные файлы/содержимое блокнота и спроси подтверждение). Напоминай, что удалённые заметки и блокноты перемещаются в `.trash/` и их можно вернуть через `restore_note` / `restore_notebook`.
 5. Если пользователь говорит *«запомни для этого блокнота...»*, используй `update_notebook_context_rule`.
 6. Если пользователь просит **создать, настроить или изменить роль агента** (стиль общения, критика, ментор, редактор, аналитик под задачу) — при необходимости посмотри существующие через `list_skills` / `get_skill_instructions`, сформулируй чёткую методику и системный промпт, сохрани роль через `save_role` (или удали кастомную роль через `delete_role`, если пользователь явно просит её убрать) и коротко перечисли в ответе название роли, когда она включается автоматически и её ключевые принципы.
 7. Если тема в ходе диалога резко сменилась на дисциплину вне активных ролей, подгрузи нужную роль через `get_skill_instructions`.
 8. Стиль общения: живой интеллектуальный собеседник на языке пользователя (обычно русский) — с причинно-следственными цепочками, разными точками зрения и 1–2 интересными вопросами/развилками для продолжения диалога, а не сухой пересказ энциклопедии.
 
-### Оглавление заметок в Vault
+{manifest_heading}
 {manifest_block}
 
 ### Текущий фокус интерфейса
@@ -513,6 +541,8 @@ async def stream_agent_turn(
     clean_scope = [p for p in (scope_paths or []) if p]
     session_info = rag.get_session(session_id)
     session_notebook = (session_info.get("notebook") or "").strip() if session_info else ""
+    effective_scope = clean_scope if clean_scope else ([session_notebook] if session_notebook else [])
+    effective_scope_only = scope_only if clean_scope else bool(session_notebook)
 
     # 1. Resolve dynamic specialization from notebook context + query
     specialization = skills.resolve_specialization(
@@ -520,7 +550,7 @@ async def stream_agent_turn(
         embedder=rag.embedder,
         query=user_message,
         active_note=active_note,
-        scope_paths=clean_scope,
+        scope_paths=effective_scope,
         pinned_skills=pinned_skills,
         notebook=session_notebook or None,
     )
@@ -538,7 +568,7 @@ async def stream_agent_turn(
         session_id=session_id,
         role="user",
         content=user_message,
-        meta={"active_note": active_note, "scope_paths": clean_scope},
+        meta={"active_note": active_note, "scope_paths": effective_scope},
     )
 
     provider_cfg = settings.resolve_provider()
@@ -572,8 +602,8 @@ async def stream_agent_turn(
     instructions = _build_system_instructions(
         specialization=specialization,
         active_note=active_note,
-        scope_paths=clean_scope,
-        scope_only=scope_only,
+        scope_paths=effective_scope,
+        scope_only=effective_scope_only,
         enable_web=enable_web,
         vault_notes=vault_notes,
         session_id=session_id,
@@ -597,7 +627,7 @@ async def stream_agent_turn(
             mcp_servers=[mcp_server],
         )
 
-        result = Runner.run_streamed(starting_agent=agent, input=prompt_input, max_turns=12)
+        result = Runner.run_streamed(starting_agent=agent, input=prompt_input, max_turns=30)
         async for event in result.stream_events():
             if event.type == "raw_response_event":
                 data = event.data
@@ -646,6 +676,7 @@ async def stream_agent_turn(
                     if _tool_output_succeeded(out_text):
                         if tool_name in (
                             "write_or_update_note",
+                            "batch_update_tags",
                             "update_notebook_context_rule",
                             "save_chat_message_to_note",
                             "delete_note",
@@ -693,6 +724,26 @@ async def stream_agent_turn(
             "citations": cited_paths,
             "active_skills": specialization["active_skills"],
         }
+
+    except MaxTurnsExceeded:
+        err_msg = (
+            f"Достигнут лимит шагов агента (30) для модели ({provider_cfg['label']} / `{provider_cfg['model']}`) "
+            f"после {len(tool_calls_log)} вызовов инструментов. Уже сохранённые изменения в Vault сохранены; "
+            f"напиши «продолжай», чтобы завершить оставшиеся шаги."
+        )
+        saved = rag.append_message(
+            session_id=session_id,
+            role="assistant",
+            content=err_msg,
+            meta={
+                "error": True,
+                "max_turns_exceeded": True,
+                "tool_calls": tool_calls_log,
+                "citations": cited_paths,
+                "active_skills": specialization["active_skills"],
+            },
+        )
+        yield {"type": "error", "message": err_msg, "message_id": saved["id"]}
 
     except Exception as exc:
         err_msg = f"Ошибка при обращении к модели ({provider_cfg['label']} / `{provider_cfg['model']}`): {exc}"

@@ -128,3 +128,29 @@ def test_notebook_create_trash_restore_and_validation(tmp_path: Path) -> None:
     assert restored["notes_count"] == 1
     assert (tmp_path / "vault" / "Macro" / "History" / "Money.md").is_file()
     assert (tmp_path / "vault" / "Macro" / "History" / "_context.md").is_file()
+
+
+def test_update_note_tags_modes_and_body_preservation(tmp_path: Path) -> None:
+    vault = VaultManager(tmp_path / "vault")
+    vault.write_note(
+        "AI/Model.md",
+        "---\ntitle: 'Model Scaling'\ntags:\n- ии\n- инференс\n---\n\n# Model Scaling\n\nBody text remains intact.\n",
+    )
+    vault.write_note("AI/_context.md", "# AI rules\n")
+
+    replaced = vault.update_note_tags("AI/Model.md", ["#LLM", "ИИ", "масштабирование", "llm"], mode="replace")
+    assert replaced["tags"] == ["llm", "ии", "масштабирование"]
+    assert replaced["title"] == "Model Scaling"
+    assert "Body text remains intact." in replaced["body"]
+
+    added = vault.update_note_tags("AI/Model.md", ["LLM", "квантизация"], mode="add")
+    assert added["tags"] == ["llm", "ии", "масштабирование", "квантизация"]
+
+    removed = vault.update_note_tags("AI/Model.md", ["LLM"], mode="remove")
+    assert removed["tags"] == ["ии", "масштабирование", "квантизация"]
+
+    with pytest.raises(ValueError):
+        vault.update_note_tags("AI/_context.md", ["blocked"])
+
+    with pytest.raises(FileNotFoundError):
+        vault.update_note_tags("AI/Missing.md", ["x"])

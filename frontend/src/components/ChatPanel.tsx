@@ -246,8 +246,8 @@ export function ChatPanel({
                     onClick={() => setNotebookMenuOpen((v) => !v)}
                     title={
                       currentSessionNotebook
-                        ? `Блокнот диалога: ${currentSessionNotebook} (нажмите для смены)`
-                        : 'Общий диалог (нажмите, чтобы привязать к блокноту)'
+                        ? `Фокус диалога: только блокнот «${currentSessionNotebook}» (нажмите для смены)`
+                        : 'Общий диалог по всему Vault (нажмите, чтобы сфокусировать на блокноте)'
                     }
                     className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-slate-800/60 hover:bg-slate-800 border border-slate-700/60 text-[11px] text-slate-300 hover:text-slate-100 transition cursor-pointer max-w-[125px]"
                   >
@@ -267,7 +267,7 @@ export function ChatPanel({
                   {notebookMenuOpen && (
                     <div className="absolute right-0 top-full mt-1.5 w-52 rounded-xl bg-[#131824] border border-slate-700/80 shadow-2xl p-1.5 z-50 space-y-0.5">
                       <div className="px-2 py-1 text-[10px] uppercase tracking-wider text-slate-500">
-                        Привязка к блокноту
+                        Фокус диалога
                       </div>
                       <button
                         type="button"
