@@ -372,6 +372,21 @@ class VaultManager:
 
         return build_dir(self.vault_dir)
 
+    def list_notebooks(self) -> list[str]:
+        """Return sorted relative paths of all non-hidden notebook folders in the vault."""
+        notebooks: list[str] = []
+
+        def _walk(current: Path) -> None:
+            for child in current.iterdir():
+                if child.name.startswith(".") or not child.is_dir():
+                    continue
+                notebooks.append(self.rel_str(child))
+                _walk(child)
+
+        if self.vault_dir.is_dir():
+            _walk(self.vault_dir)
+        return sorted(notebooks, key=str.lower)
+
     def get_notebook_context(self, rel_paths: list[str] | None = None) -> dict[str, Any]:
         """Gather _context.md rules and frontmatter hints for given note paths."""
         rules: list[str] = []

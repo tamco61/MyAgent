@@ -30,6 +30,8 @@ import { RolesPopover } from './chat/RolesPopover';
 interface ChatPanelProps {
   sessions: ChatSession[];
   activeSessionId: string | null;
+  activeSessionNotebook: string;
+  deletingSessionIds: string[];
   messages: ChatMessage[];
   isStreaming: boolean;
   provider: ProviderStatus | null;
@@ -47,6 +49,7 @@ interface ChatPanelProps {
   onSelectSession: (sessionId: string) => void;
   onCreateSession: () => void;
   onUpdateSession: (sessionId: string, payload: { title?: string; notebook?: string }) => Promise<void>;
+  onChangeNotebook: (notebook: string) => Promise<void>;
   onDeleteSession: (sessionId: string) => void;
   onTogglePinSkill: (skillId: string) => void;
   onClearPinnedSkills: () => void;
@@ -67,6 +70,8 @@ interface ChatPanelProps {
 export function ChatPanel({
   sessions,
   activeSessionId,
+  activeSessionNotebook,
+  deletingSessionIds,
   messages,
   isStreaming,
   provider,
@@ -84,6 +89,7 @@ export function ChatPanel({
   onSelectSession,
   onCreateSession,
   onUpdateSession,
+  onChangeNotebook,
   onDeleteSession,
   onTogglePinSkill,
   onClearPinnedSkills,
@@ -168,8 +174,8 @@ export function ChatPanel({
     setEditingSessionId(null);
   };
 
-  const activeSession = sessions.find((s) => s.id === activeSessionId) ?? sessions[0] ?? null;
-  const currentSessionNotebook = (activeSession?.notebook ?? '').trim();
+  const activeSession = activeSessionId ? (sessions.find((s) => s.id === activeSessionId) ?? null) : null;
+  const currentSessionNotebook = activeSessionNotebook.trim();
   const hasContextRules = specialization.context_files.length > 0;
 
   const notebookOptions = useMemo(() => {
@@ -243,86 +249,84 @@ export function ChatPanel({
 
             <div className="flex items-center gap-1 shrink-0">
               {/* Notebook Binding Pill */}
-              {activeSession && (
-                <div className="relative" ref={notebookPopoverRef}>
-                  <button
-                    type="button"
-                    onClick={() => setNotebookMenuOpen((v) => !v)}
-                    title={
+              <div className="relative" ref={notebookPopoverRef}>
+                <button
+                  type="button"
+                  onClick={() => setNotebookMenuOpen((v) => !v)}
+                  title={
+                    currentSessionNotebook
+                      ? `Фокус диалога: только блокнот «${currentSessionNotebook}» (нажмите для смены)`
+                      : 'Общий диалог по всему Vault (нажмите, чтобы сфокусировать на блокноте)'
+                  }
+                  className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-slate-800/60 hover:bg-slate-800 border border-slate-700/60 text-[11px] text-slate-300 hover:text-slate-100 transition cursor-pointer max-w-[125px]"
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                       currentSessionNotebook
-                        ? `Фокус диалога: только блокнот «${currentSessionNotebook}» (нажмите для смены)`
-                        : 'Общий диалог по всему Vault (нажмите, чтобы сфокусировать на блокноте)'
-                    }
-                    className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-slate-800/60 hover:bg-slate-800 border border-slate-700/60 text-[11px] text-slate-300 hover:text-slate-100 transition cursor-pointer max-w-[125px]"
-                  >
-                    <span
-                      className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                        currentSessionNotebook
-                          ? getFolderColor(currentSessionNotebook).dotClass
-                          : 'bg-slate-400'
-                      }`}
-                    />
-                    <span className="truncate">
-                      {currentSessionNotebook || 'Общий'}
-                    </span>
-                    <ChevronDown className="w-3 h-3 text-slate-500 shrink-0" />
-                  </button>
+                        ? getFolderColor(currentSessionNotebook).dotClass
+                        : 'bg-slate-400'
+                    }`}
+                  />
+                  <span className="truncate">
+                    {currentSessionNotebook || 'Общий'}
+                  </span>
+                  <ChevronDown className="w-3 h-3 text-slate-500 shrink-0" />
+                </button>
 
-                  {notebookMenuOpen && (
-                    <div className="absolute right-0 top-full mt-1.5 w-52 rounded-xl bg-ui-elevated border border-slate-700/80 shadow-2xl p-1.5 z-50 space-y-0.5">
-                      <div className="px-2 py-1 text-[10px] uppercase tracking-wider text-slate-500">
-                        Фокус диалога
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void onUpdateSession(activeSession.id, { notebook: '' });
-                          setNotebookMenuOpen(false);
-                        }}
-                        className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-xs text-left transition cursor-pointer ${
-                          currentSessionNotebook === ''
-                            ? 'bg-indigo-500/18 text-indigo-100'
-                            : 'text-slate-300 hover:bg-slate-800/70'
-                        }`}
-                      >
-                        <span className="flex items-center gap-2 truncate">
-                          <span className="w-1.5 h-1.5 rounded-full bg-slate-400 shrink-0" />
-                          <span>Общий (весь Vault)</span>
-                        </span>
-                        {currentSessionNotebook === '' && (
-                          <Check className="w-3.5 h-3.5 text-indigo-300 shrink-0" />
-                        )}
-                      </button>
-
-                      {notebookOptions.map((nb) => {
-                        const fStyle = getFolderColor(nb);
-                        const selected = currentSessionNotebook === nb;
-                        return (
-                          <button
-                            key={nb}
-                            type="button"
-                            onClick={() => {
-                              void onUpdateSession(activeSession.id, { notebook: nb });
-                              setNotebookMenuOpen(false);
-                            }}
-                            className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-xs text-left transition cursor-pointer ${
-                              selected
-                                ? 'bg-indigo-500/18 text-indigo-100'
-                                : 'text-slate-300 hover:bg-slate-800/70'
-                            }`}
-                          >
-                            <span className="flex items-center gap-2 min-w-0 truncate">
-                              <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${fStyle.dotClass}`} />
-                              <span className="truncate">{nb}</span>
-                            </span>
-                            {selected && <Check className="w-3.5 h-3.5 text-indigo-300 shrink-0" />}
-                          </button>
-                        );
-                      })}
+                {notebookMenuOpen && (
+                  <div className="absolute right-0 top-full mt-1.5 w-52 rounded-xl bg-ui-elevated border border-slate-700/80 shadow-2xl p-1.5 z-50 space-y-0.5">
+                    <div className="px-2 py-1 text-[10px] uppercase tracking-wider text-slate-500">
+                      Фокус диалога
                     </div>
-                  )}
-                </div>
-              )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void onChangeNotebook('');
+                        setNotebookMenuOpen(false);
+                      }}
+                      className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-xs text-left transition cursor-pointer ${
+                        currentSessionNotebook === ''
+                          ? 'bg-indigo-500/18 text-indigo-100'
+                          : 'text-slate-300 hover:bg-slate-800/70'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2 truncate">
+                        <span className="w-1.5 h-1.5 rounded-full bg-slate-400 shrink-0" />
+                        <span>Общий (весь Vault)</span>
+                      </span>
+                      {currentSessionNotebook === '' && (
+                        <Check className="w-3.5 h-3.5 text-indigo-300 shrink-0" />
+                      )}
+                    </button>
+
+                    {notebookOptions.map((nb) => {
+                      const fStyle = getFolderColor(nb);
+                      const selected = currentSessionNotebook === nb;
+                      return (
+                        <button
+                          key={nb}
+                          type="button"
+                          onClick={() => {
+                            void onChangeNotebook(nb);
+                            setNotebookMenuOpen(false);
+                          }}
+                          className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-xs text-left transition cursor-pointer ${
+                            selected
+                              ? 'bg-indigo-500/18 text-indigo-100'
+                              : 'text-slate-300 hover:bg-slate-800/70'
+                          }`}
+                        >
+                          <span className="flex items-center gap-2 min-w-0 truncate">
+                            <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${fStyle.dotClass}`} />
+                            <span className="truncate">{nb}</span>
+                          </span>
+                          {selected && <Check className="w-3.5 h-3.5 text-indigo-300 shrink-0" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
 
               <button
                 type="button"
@@ -346,6 +350,7 @@ export function ChatPanel({
         <ChatHistoryView
           sessions={sessions}
           activeSessionId={activeSessionId}
+          deletingSessionIds={deletingSessionIds}
           activeNotebook={activeNotebook}
           expanded={expanded}
           isStreaming={isStreaming}
