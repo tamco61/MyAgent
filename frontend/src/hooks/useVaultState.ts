@@ -290,7 +290,12 @@ export function useVaultState({
   );
 
   const handleSaveThoughtToNote = useCallback(
-    async (payload: { path: string; content: string; heading?: string | null }): Promise<string> => {
+    async (payload: {
+      path: string;
+      content: string;
+      heading?: string | null;
+      author_model?: string | null;
+    }): Promise<string> => {
       if (
         activeNotePathRef.current === payload.path &&
         noteDirtyRef.current &&
@@ -302,6 +307,7 @@ export function useVaultState({
         path: payload.path,
         content: payload.content,
         heading: payload.heading ?? null,
+        author_model: payload.author_model ?? null,
       });
       if (activeNotePathRef.current === saved.path) {
         noteDirtyRef.current = false;

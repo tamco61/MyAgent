@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Box,
+  Cpu,
   LocateFixed,
   Orbit,
   RefreshCw,
@@ -807,6 +808,12 @@ export function GraphView({
             <span>Связей: {hovered.node.degree}</span>
             <span>Слов: {hovered.node.word_count}</span>
           </div>
+          {hovered.node.author_model && (
+            <div className="mt-1 flex items-center gap-1 text-[10px] text-cyan-200/90">
+              <Cpu className="w-3 h-3 text-cyan-400 shrink-0" />
+              <span className="truncate font-mono">{hovered.node.author_model}</span>
+            </div>
+          )}
           {hovered.node.tags.length > 0 && (
             <div className="flex flex-wrap gap-1 mt-1.5">
               {hovered.node.tags.slice(0, 4).map((t) => (

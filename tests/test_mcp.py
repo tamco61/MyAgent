@@ -246,6 +246,75 @@ async def test_mcp_save_chat_message_to_note_verbatim(tmp_path: Path, skills_dir
 
 
 @pytest.mark.asyncio
+async def test_mcp_author_model_attribution(tmp_path: Path, skills_dir: Path) -> None:
+    vault_dir = tmp_path / "vault"
+    data_dir = tmp_path / "data"
+    vault_dir.mkdir(parents=True)
+
+    rag = RagEngine(data_dir / "brain.db", LocalEmbedder(provider="hash"))
+    rag.set_active_model("cloudru", "GigaChat/GigaChat-4-708B-A41")
+
+    sess = rag.create_session(title="Attribution")
+    older_msg = rag.append_message(
+        sess["id"],
+        "assistant",
+        "# Старый ответ\n\nСоставлено другой моделью.\n",
+        meta={"provider": "gemini", "model": "gemini-2.5-pro"},
+    )
+
+    env = dict(os.environ)
+    env["VAULT_DIR"] = str(vault_dir)
+    env["SKILLS_DIR"] = str(skills_dir)
+    env["DATA_DIR"] = str(data_dir)
+    env["EMBEDDING_PROVIDER"] = "hash"
+
+    async with MCPServerStdio(
+        name="test-vault-mcp-author",
+        params={
+            "command": sys.executable,
+            "args": ["-m", "backend.mcp_server"],
+            "cwd": str(ROOT_DIR),
+            "env": env,
+        },
+        client_session_timeout_seconds=20.0,
+    ) as server:
+        await server.call_tool(
+            "write_or_update_note",
+            {
+                "note_path": "AI/Generated.md",
+                "content": "# Generated\n\nAnalysis body.",
+                "mode": "overwrite",
+                "tags": ["ai"],
+            },
+        )
+        gen_read = json.loads(
+            "".join(
+                getattr(c, "text", "")
+                for c in (await server.call_tool("read_note", {"note_path": "AI/Generated.md"})).content
+            )
+        )
+        assert gen_read["author_model"] == "GigaChat/GigaChat-4-708B-A41"
+
+        # save_chat_message_to_note should credit the model from the saved message meta
+        await server.call_tool(
+            "save_chat_message_to_note",
+            {
+                "note_path": "AI/From_Old_Message.md",
+                "session_id": sess["id"],
+                "message_id": older_msg["id"],
+                "mode": "overwrite",
+            },
+        )
+        old_read = json.loads(
+            "".join(
+                getattr(c, "text", "")
+                for c in (await server.call_tool("read_note", {"note_path": "AI/From_Old_Message.md"})).content
+            )
+        )
+        assert old_read["author_model"] == "gemini-2.5-pro"
+
+
+@pytest.mark.asyncio
 async def test_mcp_save_and_delete_role(tmp_path: Path, skills_dir: Path) -> None:
     vault_dir = tmp_path / "vault"
     data_dir = tmp_path / "data"

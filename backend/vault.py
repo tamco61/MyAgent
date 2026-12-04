@@ -63,6 +63,26 @@ def normalize_tags(raw_tags: list[str] | str | None) -> list[str]:
     return out
 
 
+YANDEX_MODEL_URI_RE = re.compile(r"^gpt://[^/]+/")
+
+
+def format_model_badge(model: str | None) -> str:
+    """Normalize LLM model identifier for frontmatter and UI display (stripping Yandex folder URI)."""
+    clean = str(model or "").strip()
+    if not clean:
+        return ""
+    return YANDEX_MODEL_URI_RE.sub("", clean).strip()
+
+
+def extract_author_model(frontmatter: dict[str, Any]) -> str | None:
+    """Return normalized author_model from frontmatter if recorded, else None."""
+    raw = frontmatter.get("author_model") or frontmatter.get("generated_by")
+    if not isinstance(raw, str):
+        return None
+    clean = format_model_badge(raw)
+    return clean or None
+
+
 def strip_code_blocks(text: str) -> str:
     """Remove fenced and inline code so tags/links inside code aren't counted."""
     no_fenced = FENCED_CODE_RE.sub("", text)
@@ -231,6 +251,7 @@ class VaultManager:
                     "tags": tags,
                     "outgoing_raw": links,
                     "is_context": is_ctx,
+                    "author_model": extract_author_model(fm),
                     "word_count": len(body.split()),
                     "updated_at": stat.st_mtime,
                 }
@@ -271,6 +292,7 @@ class VaultManager:
                             "title": meta.get("title", child.stem),
                             "tags": meta.get("tags", []),
                             "is_context": meta.get("is_context", False),
+                            "author_model": meta.get("author_model"),
                             "word_count": meta.get("word_count", 0),
                             "updated_at": meta.get("updated_at", 0),
                         }
@@ -411,6 +433,7 @@ class VaultManager:
             "body": body,
             "frontmatter": fm,
             "tags": tags,
+            "author_model": extract_author_model(fm),
             "outgoing_links": outgoing_links,
             "backlinks": backlinks,
             "notebook_context": nb_ctx,
@@ -431,6 +454,7 @@ class VaultManager:
         content: str,
         heading: str | None = None,
         tags: list[str] | None = None,
+        author_model: str | None = None,
     ) -> dict[str, Any]:
         """Append insight or structured content to an existing or new note."""
         target = self.resolve_path(rel_path)
@@ -454,6 +478,9 @@ class VaultManager:
             }
             if tags:
                 fm["tags"] = tags
+            clean_model = format_model_badge(author_model)
+            if clean_model:
+                fm["author_model"] = clean_model
             body_out = f"{chunk}\n" if h1_first else f"# {title}\n\n{chunk}\n"
             updated = dump_frontmatter(fm, body_out)
 
@@ -760,6 +787,7 @@ class VaultManager:
                 "label": n["title"],
                 "folder": n["folder"] or "Root",
                 "tags": n["tags"],
+                "author_model": n.get("author_model"),
                 "word_count": n["word_count"],
                 "degree": 0,
             }

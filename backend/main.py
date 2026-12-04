@@ -43,6 +43,7 @@ class NoteAppendRequest(BaseModel):
     content: str
     heading: str | None = None
     tags: list[str] | None = None
+    author_model: str | None = None
 
 
 class ImportChatRequest(BaseModel):
@@ -256,6 +257,7 @@ def create_app(custom_settings: Settings | None = None, start_mcp: bool = True) 
                 req.content,
                 heading=req.heading,
                 tags=req.tags,
+                author_model=req.author_model,
             )
             svc.rag.sync_single_note(svc.vault, note["path"])
             return note

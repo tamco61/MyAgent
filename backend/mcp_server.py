@@ -13,7 +13,13 @@ from mcp.server.mcpserver import MCPServer
 from backend.config import Settings
 from backend.rag import LocalEmbedder, RagEngine
 from backend.skills import SkillRegistry
-from backend.vault import VaultManager, dump_frontmatter, normalize_tags, parse_frontmatter
+from backend.vault import (
+    VaultManager,
+    dump_frontmatter,
+    format_model_badge,
+    normalize_tags,
+    parse_frontmatter,
+)
 
 _SETTINGS = Settings()
 _VAULT = VaultManager(_SETTINGS.vault_dir)
@@ -32,6 +38,13 @@ mcp = MCPServer(
         "save new insights back to the vault, and load specialized skills."
     ),
 )
+
+
+def _current_author_model() -> str | None:
+    """Return normalized active LLM model name for the current turn, or None."""
+    info = _RAG.get_active_model()
+    clean = format_model_badge(info.get("model"))
+    return clean or None
 
 
 @mcp.tool()
@@ -84,6 +97,7 @@ def read_note(
         "path": note["path"],
         "title": note["title"],
         "tags": note["tags"],
+        "author_model": note.get("author_model"),
         "outgoing_links": note["outgoing_links"],
         "backlinks": note["backlinks"],
         "content": note["content"],
@@ -144,14 +158,20 @@ def write_or_update_note(
                 {"error": f"Unsupported mode: {mode!r}. Use 'append' or 'overwrite'."},
                 ensure_ascii=False,
             )
+        author_model = _current_author_model()
         if mode_norm in ("overwrite", "replace"):
-            if tags:
-                fm, body = parse_frontmatter(content)
-                if not normalize_tags(fm.get("tags")):
-                    clean_tags = normalize_tags(tags)
-                    if clean_tags:
-                        fm["tags"] = clean_tags
-                        content = dump_frontmatter(fm, body)
+            fm, body = parse_frontmatter(content)
+            changed = False
+            if tags and not normalize_tags(fm.get("tags")):
+                clean_tags = normalize_tags(tags)
+                if clean_tags:
+                    fm["tags"] = clean_tags
+                    changed = True
+            if author_model:
+                fm["author_model"] = author_model
+                changed = True
+            if changed:
+                content = dump_frontmatter(fm, body)
             note = _VAULT.write_note(note_path, content)
         else:
             note = _VAULT.append_to_note(
@@ -159,6 +179,7 @@ def write_or_update_note(
                 content,
                 heading=heading or None,
                 tags=tags or None,
+                author_model=author_model,
             )
         _RAG.sync_single_note(_VAULT, note["path"])
         return json.dumps(
@@ -261,6 +282,8 @@ def save_chat_message_to_note(
             ensure_ascii=False,
         )
 
+    msg_meta = msg.get("meta") or {}
+    author_model = format_model_badge(msg_meta.get("model")) or _current_author_model()
     raw_content = str(msg["content"]).strip()
     try:
         if mode == "append":
@@ -269,11 +292,15 @@ def save_chat_message_to_note(
                 raw_content,
                 heading=heading or None,
                 tags=tags or None,
+                author_model=author_model,
             )
         else:
             fm, body = parse_frontmatter(raw_content)
             if fm:
-                final_md = raw_content if raw_content.endswith("\n") else f"{raw_content}\n"
+                if author_model:
+                    fm["author_model"] = author_model
+                body_nl = body if body.endswith("\n") else f"{body}\n"
+                final_md = dump_frontmatter(fm, body_nl)
             else:
                 stem_title = Path(note_path).stem.replace("_", " ")
                 first_h1 = next(
@@ -286,6 +313,8 @@ def save_chat_message_to_note(
                 }
                 if tags:
                     meta_fm["tags"] = tags
+                if author_model:
+                    meta_fm["author_model"] = author_model
                 final_md = dump_frontmatter(meta_fm, f"{body}\n")
             note = _VAULT.write_note(note_path, final_md)
 

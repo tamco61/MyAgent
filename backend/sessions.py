@@ -408,3 +408,29 @@ class SessionStore:
         """Remove pending delete confirmation marker for a note."""
         with self._connect() as conn:
             conn.execute("DELETE FROM meta WHERE key = ?", (f"pending_delete:{note_path}",))
+
+    def set_active_model(self, provider: str, model: str) -> None:
+        """Persist active provider/model for the current turn so MCP subprocesses can attribute notes."""
+        payload = json.dumps(
+            {"provider": str(provider or "").strip(), "model": str(model or "").strip()},
+            ensure_ascii=False,
+        )
+        with self._connect() as conn:
+            self._set_meta(conn, "active_turn_model", payload)
+
+    def get_active_model(self) -> dict[str, str]:
+        """Read active provider/model recorded for the current agent turn."""
+        with self._connect() as conn:
+            val = self._get_meta(conn, "active_turn_model")
+        if not val:
+            return {"provider": "", "model": ""}
+        try:
+            parsed = json.loads(val)
+            if isinstance(parsed, dict):
+                return {
+                    "provider": str(parsed.get("provider") or "").strip(),
+                    "model": str(parsed.get("model") or "").strip(),
+                }
+        except (ValueError, TypeError):
+            pass
+        return {"provider": "", "model": ""}
