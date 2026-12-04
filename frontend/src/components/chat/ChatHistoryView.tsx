@@ -21,6 +21,7 @@ function formatRelativeTime(tsSec: number): string {
 interface ChatHistoryViewProps {
   sessions: ChatSession[];
   activeSessionId: string | null;
+  deletingSessionIds: string[];
   activeNotebook: string;
   expanded: boolean;
   isStreaming: boolean;
@@ -41,6 +42,7 @@ interface ChatHistoryViewProps {
 export function ChatHistoryView({
   sessions,
   activeSessionId,
+  deletingSessionIds,
   activeNotebook,
   expanded,
   isStreaming,
@@ -262,7 +264,7 @@ export function ChatHistoryView({
                                     e.stopPropagation();
                                     onDeleteSession(s.id);
                                   }}
-                                  disabled={isStreaming}
+                                  disabled={isStreaming || deletingSessionIds.includes(s.id)}
                                   title="Удалить диалог"
                                   className="p-1 rounded text-slate-400 hover:text-rose-300 hover:bg-slate-700/60 disabled:opacity-30 cursor-pointer"
                                 >

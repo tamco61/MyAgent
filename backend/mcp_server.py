@@ -120,9 +120,11 @@ def list_notes(
 ) -> str:
     """List notes in the local Markdown vault with titles, tags, and word counts (paginated)."""
     notes = _VAULT.list_notes(include_context=False)
+    notebooks = _VAULT.list_notebooks()
     prefix = folder.strip().strip("/").lower()
     if prefix:
         notes = [n for n in notes if n["folder"].lower() == prefix or n["folder"].lower().startswith(f"{prefix}/")]
+        notebooks = [nb for nb in notebooks if nb.lower() == prefix or nb.lower().startswith(f"{prefix}/")]
     lim = max(1, min(int(limit), 200))
     off = max(0, int(offset))
     total = len(notes)
@@ -144,6 +146,7 @@ def list_notes(
             "offset": off,
             "limit": lim,
             "has_more": (off + len(summary)) < total,
+            "notebooks": notebooks,
             "notes": summary,
         }
     )
@@ -484,8 +487,9 @@ def delete_note(
                 "word_count": note["word_count"],
                 "backlinks_count": len(note["backlinks"]),
                 "hint": (
-                    "STOP HERE. Do NOT call delete_note again in this turn. "
-                    "Show this note to the user and wait for their NEXT message confirming deletion."
+                    "Do NOT call delete_note with confirm=True in this turn. "
+                    "You may preview other notes with confirm=False in this turn, then show the list to the user "
+                    "and wait for ONE confirmation in their NEXT message."
                 ),
             }
         )
@@ -662,8 +666,10 @@ def delete_notebook(
                 "notes_preview": info["notes"][:15],
                 "has_context": info["has_context"],
                 "hint": (
-                    "STOP HERE. Do NOT call delete_notebook again in this turn. "
-                    "Show the user this notebook and the count/list of notes inside, and wait for their NEXT message confirming deletion."
+                    "Do NOT call delete_notebook with confirm=True in this turn. "
+                    "To delete multiple notebooks at once, prefer batch_delete_notebooks(folder_paths=[...], confirm=False), "
+                    "or preview other notebooks with confirm=False in this turn, then show the list and wait for ONE confirmation "
+                    "in the user's NEXT message."
                 ),
             }
         )
@@ -747,6 +753,184 @@ def delete_notebook(
         )
     except (FileNotFoundError, ValueError) as exc:
         return json.dumps({"error": str(exc)}, ensure_ascii=False)
+
+
+@mcp.tool()
+def batch_delete_notebooks(
+    folder_paths: Annotated[
+        list[str],
+        "List of exact relative notebook folder paths inside vault to delete together, e.g. ['AI', 'Economics']",
+    ],
+    confirm: Annotated[
+        bool,
+        "Must be True ONLY after the user explicitly confirmed deleting all listed notebooks",
+    ] = False,
+) -> str:
+    """Safely move multiple notebook folders to vault/.trash/ with a single two-step confirmation."""
+    raw_paths: Any = folder_paths
+    if isinstance(raw_paths, str):
+        try:
+            raw_paths = json.loads(raw_paths)
+        except Exception as exc:
+            return _dumps({"status": "error", "error": f"Invalid folder_paths JSON: {exc}"})
+
+    if not isinstance(raw_paths, list) or not raw_paths:
+        return _dumps({"status": "error", "error": "'folder_paths' must be a non-empty list of notebook paths."})
+
+    for item in raw_paths:
+        if "*" in str(item) or "?" in str(item):
+            return _dumps(
+                {
+                    "status": "error",
+                    "error": "Wildcards are not allowed. Specify exact notebook folder paths.",
+                }
+            )
+
+    inspected_by_path: dict[str, dict[str, Any]] = {}
+    errors: list[dict[str, str]] = []
+    for item in raw_paths:
+        fp = str(item or "").strip()
+        if not fp:
+            errors.append({"folder_path": "", "error": "Notebook path cannot be empty."})
+            continue
+        try:
+            info = _VAULT.inspect_notebook(fp)
+        except (FileNotFoundError, ValueError) as exc:
+            errors.append({"folder_path": fp, "error": str(exc)})
+            continue
+        inspected_by_path.setdefault(info["path"], info)
+
+    canonical_paths = set(inspected_by_path.keys())
+    target_infos = [
+        info
+        for path, info in inspected_by_path.items()
+        if not any(other != path and path.startswith(f"{other}/") for other in canonical_paths)
+    ]
+
+    if not target_infos:
+        return _dumps(
+            {
+                "status": "error",
+                "error": errors[0]["error"] if errors else "No valid notebooks specified.",
+                "errors": errors,
+            }
+        )
+
+    latest_user = _RAG.get_latest_user_message()
+    current_user_msg_id = int(latest_user["id"])
+    current_session_id = str(latest_user["session_id"] or "")
+
+    notebooks_summary = [
+        {
+            "path": info["path"],
+            "notes_count": info["notes_count"],
+            "notes_preview": info["notes"][:10],
+            "has_context": info["has_context"],
+        }
+        for info in target_infos
+    ]
+    total_notes_count = sum(int(info["notes_count"]) for info in target_infos)
+
+    if not confirm:
+        for info in target_infos:
+            _RAG.set_pending_delete(f"notebook:{info['path']}", current_user_msg_id, current_session_id)
+        return _dumps(
+            {
+                "status": "confirmation_required",
+                "notebooks_count": len(target_infos),
+                "total_notes_count": total_notes_count,
+                "notebooks": notebooks_summary,
+                "errors": errors,
+                "hint": (
+                    "Do NOT call batch_delete_notebooks or delete_notebook with confirm=True in this turn. "
+                    "Show the user this full list of notebooks and total notes count, and wait for ONE confirmation in their NEXT message."
+                ),
+            }
+        )
+
+    unpreviewed_paths: list[str] = []
+    same_turn_paths: list[str] = []
+    for info in target_infos:
+        pending_key = f"notebook:{info['path']}"
+        pending_info = _RAG.get_pending_delete_info(pending_key)
+        if pending_info is None:
+            unpreviewed_paths.append(info["path"])
+            continue
+        pending_id = int(pending_info["msg_id"])
+        pending_session = str(pending_info.get("session_id") or "")
+        if pending_session and current_session_id and pending_session != current_session_id:
+            unpreviewed_paths.append(info["path"])
+            continue
+        if current_user_msg_id <= pending_id:
+            same_turn_paths.append(info["path"])
+            continue
+        if current_session_id and _RAG.count_user_messages_after(current_session_id, pending_id) > 1:
+            unpreviewed_paths.append(info["path"])
+            continue
+
+    if unpreviewed_paths:
+        for info in target_infos:
+            _RAG.set_pending_delete(f"notebook:{info['path']}", current_user_msg_id, current_session_id)
+        return _dumps(
+            {
+                "status": "blocked_no_preview",
+                "blocked_paths": unpreviewed_paths,
+                "notebooks_count": len(target_infos),
+                "total_notes_count": total_notes_count,
+                "notebooks": notebooks_summary,
+                "errors": errors,
+                "error": (
+                    "Deletion blocked: all notebooks must be previewed and confirmed together "
+                    "in the user's NEXT message before deleting."
+                ),
+            }
+        )
+
+    if same_turn_paths:
+        return _dumps(
+            {
+                "status": "blocked_same_turn",
+                "blocked_paths": same_turn_paths,
+                "error": (
+                    "Deletion blocked: cannot confirm in the same turn. Stop calling tools with confirm=True, "
+                    "ask the user to confirm, and wait for their NEXT message."
+                ),
+            }
+        )
+
+    trashed_items: list[dict[str, Any]] = []
+    deleted_notes_total = 0
+    for info in target_infos:
+        pending_key = f"notebook:{info['path']}"
+        try:
+            trashed = _VAULT.trash_notebook(info["path"])
+            _RAG.clear_pending_delete(pending_key)
+            deleted_notes_total += int(trashed["notes_count"])
+            trashed_items.append(
+                {
+                    "original_path": trashed["original_path"],
+                    "trash_path": trashed["trash_path"],
+                    "notes_count": trashed["notes_count"],
+                }
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            errors.append({"folder_path": info["path"], "error": str(exc)})
+
+    if trashed_items:
+        _RAG.sync_vault(_VAULT)
+        _refresh_sync_sig(full_sync_completed=True)
+
+    payload: dict[str, Any] = {
+        "status": "moved_to_trash" if trashed_items else "error",
+        "deleted_count": len(trashed_items),
+        "total_notes_count": deleted_notes_total,
+        "trashed": trashed_items,
+        "errors": errors,
+        "recoverable": True,
+    }
+    if not trashed_items:
+        payload["error"] = errors[0]["error"] if errors else "No notebooks were deleted."
+    return _dumps(payload)
 
 
 @mcp.tool()

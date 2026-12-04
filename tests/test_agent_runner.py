@@ -153,6 +153,7 @@ def test_build_system_instructions_strictly_scopes_to_session_notebook() -> None
     assert "scope_only=true" in sys_msg
     assert 'folder="Robotics"' in sys_msg
     assert "batch_update_tags" in sys_msg
+    assert "batch_delete_notebooks" in sys_msg
 
 
 def test_build_system_instructions_injects_exact_datetime_grounding() -> None:

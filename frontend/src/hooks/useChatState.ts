@@ -69,6 +69,8 @@ export function useChatState({
 
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [draftNotebook, setDraftNotebook] = useState<string>('');
+  const [deletingSessionIds, setDeletingSessionIds] = useState<string[]>([]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
   const [specRefreshTick, setSpecRefreshTick] = useState(0);
@@ -77,7 +79,15 @@ export function useChatState({
   const isStreamingRef = useRef(false);
   const sessionReqIdRef = useRef(0);
   const activeSessionIdRef = useRef<string | null>(null);
+  const sessionsRef = useRef<ChatSession[]>([]);
+  const messagesRef = useRef<ChatMessage[]>([]);
+  const draftNotebookRef = useRef<string>('');
+  const deletingSessionIdsRef = useRef<Set<string>>(new Set());
+
   activeSessionIdRef.current = activeSessionId;
+  sessionsRef.current = sessions;
+  messagesRef.current = messages;
+  draftNotebookRef.current = draftNotebook;
 
   const hydrateChat = useCallback(
     (data: {
@@ -87,9 +97,13 @@ export function useChatState({
       messages: StoredChatMessage[];
     }) => {
       setAllSkills(data.skills);
+      sessionsRef.current = data.sessions;
       setSessions(data.sessions);
+      activeSessionIdRef.current = data.activeSessionId;
       setActiveSessionId(data.activeSessionId);
-      setMessages(normalizeStoredMessages(data.messages));
+      const normalized = normalizeStoredMessages(data.messages);
+      messagesRef.current = normalized;
+      setMessages(normalized);
     },
     []
   );
@@ -99,9 +113,12 @@ export function useChatState({
   }, []);
 
   const activeSessionNotebook = useMemo(() => {
-    const activeSession = sessions.find((s) => s.id === activeSessionId) ?? sessions[0] ?? null;
+    if (!activeSessionId) {
+      return draftNotebook.trim();
+    }
+    const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
     return (activeSession?.notebook ?? '').trim();
-  }, [sessions, activeSessionId]);
+  }, [sessions, activeSessionId, draftNotebook]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -135,11 +152,14 @@ export function useChatState({
     async (sessionId: string) => {
       if (isStreamingRef.current) return;
       const reqId = ++sessionReqIdRef.current;
+      activeSessionIdRef.current = sessionId;
       setActiveSessionId(sessionId);
       try {
         const hist = await getSessionMessages(sessionId);
         if (sessionReqIdRef.current !== reqId) return;
-        setMessages(normalizeStoredMessages(hist.messages));
+        const normalized = normalizeStoredMessages(hist.messages);
+        messagesRef.current = normalized;
+        setMessages(normalized);
       } catch (err) {
         if (sessionReqIdRef.current !== reqId) return;
         showError(err, 'Не удалось загрузить историю диалога');
@@ -148,27 +168,13 @@ export function useChatState({
     [showError]
   );
 
-  const handleCreateSession = useCallback(async () => {
-    if (isStreamingRef.current) return;
-    try {
-      const created = await createSession(
-        'Новый диалог',
-        activeNotePath ? [activeNotePath] : [],
-        activeNotebook
-      );
-      setSessions((prev) => [created, ...prev]);
-      setActiveSessionId(created.id);
-      setMessages([]);
-    } catch (err) {
-      showError(err, 'Не удалось создать диалог');
-    }
-  }, [activeNotePath, activeNotebook, showError]);
-
   const handleUpdateSession = useCallback(
     async (sessionId: string, payload: { title?: string; notebook?: string }) => {
       try {
         const updated = await updateSession(sessionId, payload);
-        setSessions((prev) => prev.map((s) => (s.id === sessionId ? updated : s)));
+        const next = sessionsRef.current.map((s) => (s.id === sessionId ? updated : s));
+        sessionsRef.current = next;
+        setSessions(next);
       } catch (err) {
         showError(err, 'Не удалось обновить диалог');
       }
@@ -176,44 +182,99 @@ export function useChatState({
     [showError]
   );
 
+  const handleChangeSessionNotebook = useCallback(
+    async (notebook: string) => {
+      const targetId = activeSessionIdRef.current;
+      if (targetId) {
+        await handleUpdateSession(targetId, { notebook });
+      } else {
+        const clean = notebook.trim();
+        draftNotebookRef.current = clean;
+        setDraftNotebook(clean);
+      }
+    },
+    [handleUpdateSession]
+  );
+
+  const handleCreateSession = useCallback(async () => {
+    if (isStreamingRef.current) return;
+    const cleanNb = activeNotebook.trim();
+    const isEmptySession = (s: ChatSession) => {
+      if ((s.message_count ?? 0) !== 0) return false;
+      if (s.id === activeSessionIdRef.current && messagesRef.current.length > 0) return false;
+      return true;
+    };
+    const emptySessions = sessionsRef.current.filter(isEmptySession);
+    const existingEmpty =
+      emptySessions.find((s) => (s.notebook ?? '').trim() === cleanNb) ??
+      emptySessions[0] ??
+      null;
+
+    if (existingEmpty) {
+      if ((existingEmpty.notebook ?? '').trim() !== cleanNb) {
+        await handleUpdateSession(existingEmpty.id, { notebook: cleanNb });
+      }
+      ++sessionReqIdRef.current;
+      activeSessionIdRef.current = existingEmpty.id;
+      setActiveSessionId(existingEmpty.id);
+      messagesRef.current = [];
+      setMessages([]);
+      return;
+    }
+
+    ++sessionReqIdRef.current;
+    activeSessionIdRef.current = null;
+    setActiveSessionId(null);
+    messagesRef.current = [];
+    setMessages([]);
+    draftNotebookRef.current = cleanNb;
+    setDraftNotebook(cleanNb);
+  }, [activeNotebook, handleUpdateSession]);
+
   const handleDeleteSession = useCallback(
     async (sessionId: string) => {
-      if (isStreamingRef.current) return;
+      if (isStreamingRef.current || deletingSessionIdsRef.current.has(sessionId)) return;
+      deletingSessionIdsRef.current.add(sessionId);
+      setDeletingSessionIds(Array.from(deletingSessionIdsRef.current));
       try {
         await deleteSession(sessionId);
-        let remainingSnapshot: ChatSession[] = [];
-        setSessions((prev) => {
-          remainingSnapshot = prev.filter((s) => s.id !== sessionId);
-          return remainingSnapshot;
-        });
+        const remaining = sessionsRef.current.filter((s) => s.id !== sessionId);
+        sessionsRef.current = remaining;
+        setSessions(remaining);
 
         if (sessionId !== activeSessionIdRef.current) {
           return;
         }
 
-        if (remainingSnapshot.length > 0) {
-          const nextId = remainingSnapshot[0].id;
+        if (remaining.length > 0) {
+          const nextId = remaining[0].id;
           const reqId = ++sessionReqIdRef.current;
+          activeSessionIdRef.current = nextId;
           setActiveSessionId(nextId);
           const hist = await getSessionMessages(nextId);
           if (sessionReqIdRef.current === reqId) {
-            setMessages(normalizeStoredMessages(hist.messages));
+            const normalized = normalizeStoredMessages(hist.messages);
+            messagesRef.current = normalized;
+            setMessages(normalized);
           }
         } else {
-          const created = await createSession(
-            'Новый диалог',
-            activeNotePath ? [activeNotePath] : [],
-            activeNotebook
-          );
-          setSessions([created]);
-          setActiveSessionId(created.id);
+          ++sessionReqIdRef.current;
+          const cleanNb = activeNotebook.trim();
+          activeSessionIdRef.current = null;
+          setActiveSessionId(null);
+          messagesRef.current = [];
           setMessages([]);
+          draftNotebookRef.current = cleanNb;
+          setDraftNotebook(cleanNb);
         }
       } catch (err) {
         showError(err, 'Не удалось удалить диалог');
+      } finally {
+        deletingSessionIdsRef.current.delete(sessionId);
+        setDeletingSessionIds(Array.from(deletingSessionIdsRef.current));
       }
     },
-    [activeNotePath, activeNotebook, showError]
+    [activeNotebook, showError]
   );
 
   const handleTogglePinSkill = useCallback((skillId: string) => {
@@ -272,10 +333,13 @@ export function useChatState({
           const created = await createSession(
             'Новый диалог',
             activeNotePath ? [activeNotePath] : [],
-            activeNotebook
+            draftNotebookRef.current
           );
           sessionId = created.id;
-          setSessions((prev) => [created, ...prev]);
+          const nextSessions = [created, ...sessionsRef.current];
+          sessionsRef.current = nextSessions;
+          setSessions(nextSessions);
+          activeSessionIdRef.current = sessionId;
           setActiveSessionId(sessionId);
         }
 
@@ -443,6 +507,7 @@ export function useChatState({
         );
 
         const sessList = await listSessions();
+        sessionsRef.current = sessList.sessions;
         setSessions(sessList.sessions);
         if (vaultTouched) {
           await Promise.all([
@@ -497,7 +562,6 @@ export function useChatState({
     },
     [
       activeNotePath,
-      activeNotebook,
       activeSessionNotebook,
       bumpSpecRefresh,
       enableWeb,
@@ -534,6 +598,7 @@ export function useChatState({
     sessions,
     activeSessionId,
     activeSessionNotebook,
+    deletingSessionIds,
     messages,
     isStreaming,
     citedPaths,
@@ -541,6 +606,7 @@ export function useChatState({
     handleSelectSession,
     handleCreateSession,
     handleUpdateSession,
+    handleChangeSessionNotebook,
     handleDeleteSession,
     handleTogglePinSkill,
     clearPinnedSkills,

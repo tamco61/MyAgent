@@ -614,3 +614,137 @@ async def test_mcp_list_trash_restore_and_frontmatter_repair(tmp_path: Path, ski
         assert "---tags:" not in overwrite_text
         assert overwrite_text.startswith("---\n")
 
+
+@pytest.mark.asyncio
+async def test_mcp_batch_delete_notebooks_single_confirmation(tmp_path: Path, skills_dir: Path) -> None:
+    vault_dir = tmp_path / "vault"
+    data_dir = tmp_path / "data"
+    (vault_dir / "A").mkdir(parents=True)
+    (vault_dir / "A" / "NoteA.md").write_text("# Note A\n\nAlphaToken771.\n", encoding="utf-8")
+    (vault_dir / "B").mkdir(parents=True)
+    (vault_dir / "B" / "NoteB.md").write_text("# Note B\n\nBetaToken882.\n", encoding="utf-8")
+    (vault_dir / "EmptyNb").mkdir(parents=True)
+    (vault_dir / "Unpreviewed").mkdir(parents=True)
+    (vault_dir / "Unpreviewed" / "NoteU.md").write_text("# Note U\n\nKeep me.\n", encoding="utf-8")
+    (vault_dir / "Parent" / "Child").mkdir(parents=True)
+    (vault_dir / "Parent" / "Child" / "Deep.md").write_text("# Deep\n\nNested note.\n", encoding="utf-8")
+
+    rag = RagEngine(data_dir / "brain.db", LocalEmbedder(provider="hash"))
+    sess = rag.create_session(title="Batch Delete Notebooks")
+    rag.append_message(sess["id"], "user", "Удали блокноты A, B и EmptyNb")
+
+    env = dict(os.environ)
+    env["VAULT_DIR"] = str(vault_dir)
+    env["SKILLS_DIR"] = str(skills_dir)
+    env["DATA_DIR"] = str(data_dir)
+    env["EMBEDDING_PROVIDER"] = "hash"
+
+    def _parse(res) -> dict:
+        return json.loads("".join(getattr(c, "text", "") for c in res.content))
+
+    async with MCPServerStdio(
+        name="test-batch-delete-mcp",
+        params={
+            "command": sys.executable,
+            "args": ["-m", "backend.mcp_server"],
+            "cwd": str(ROOT_DIR),
+            "env": env,
+        },
+        client_session_timeout_seconds=20.0,
+    ) as server:
+        tool_names = {t.name for t in await server.list_tools()}
+        assert "batch_delete_notebooks" in tool_names
+
+        listed = _parse(await server.call_tool("list_notes", {}))
+        assert {"A", "B", "EmptyNb", "Parent", "Parent/Child", "Unpreviewed"} <= set(listed["notebooks"])
+
+        preview = _parse(
+            await server.call_tool(
+                "batch_delete_notebooks",
+                {"folder_paths": ["A", "B", "EmptyNb"], "confirm": False},
+            )
+        )
+        assert preview["status"] == "confirmation_required"
+        assert preview["notebooks_count"] == 3
+        assert preview["total_notes_count"] == 2
+        assert (vault_dir / "A").is_dir()
+        assert (vault_dir / "B").is_dir()
+        assert (vault_dir / "EmptyNb").is_dir()
+
+        # Same-turn confirm=True must be blocked
+        same_turn = _parse(
+            await server.call_tool(
+                "batch_delete_notebooks",
+                {"folder_paths": ["A", "B", "EmptyNb"], "confirm": True},
+            )
+        )
+        assert same_turn["status"] == "blocked_same_turn"
+        assert (vault_dir / "A").is_dir()
+
+        # Confirming on the very next turn deletes all previewed notebooks in a single call
+        rag.append_message(sess["id"], "user", "Да, удаляй")
+        deleted = _parse(
+            await server.call_tool(
+                "batch_delete_notebooks",
+                {"folder_paths": ["A", "B", "EmptyNb"], "confirm": True},
+            )
+        )
+        assert deleted["status"] == "moved_to_trash"
+        assert deleted["deleted_count"] == 3
+        assert deleted["total_notes_count"] == 2
+        assert deleted["recoverable"] is True
+        assert not (vault_dir / "A").exists()
+        assert not (vault_dir / "B").exists()
+        assert not (vault_dir / "EmptyNb").exists()
+        assert (vault_dir / "Unpreviewed").is_dir()
+        for item in deleted["trashed"]:
+            assert (vault_dir / item["trash_path"]).is_dir()
+
+        search_a = _parse(await server.call_tool("search_vault", {"query": "AlphaToken771"}))
+        assert search_a["hits"] == []
+
+        # Atomic check: injecting an unpreviewed folder must block the entire batch without deleting Parent
+        rag.append_message(sess["id"], "user", "Удали Parent")
+        _parse(
+            await server.call_tool(
+                "batch_delete_notebooks",
+                {"folder_paths": ["Parent"], "confirm": False},
+            )
+        )
+        rag.append_message(sess["id"], "user", "Да")
+        partial_blocked = _parse(
+            await server.call_tool(
+                "batch_delete_notebooks",
+                {"folder_paths": ["Parent", "Unpreviewed"], "confirm": True},
+            )
+        )
+        assert partial_blocked["status"] == "blocked_no_preview"
+        assert "Unpreviewed" in partial_blocked["blocked_paths"]
+        assert (vault_dir / "Parent").is_dir()
+        assert (vault_dir / "Unpreviewed").is_dir()
+
+        # Nested folders: Parent subsumes Parent/Child without duplicate errors
+        rag.append_message(sess["id"], "user", "Удали Parent и Parent/Child")
+        nested_preview = _parse(
+            await server.call_tool(
+                "batch_delete_notebooks",
+                {"folder_paths": ["Parent", "Parent/Child"], "confirm": False},
+            )
+        )
+        assert nested_preview["status"] == "confirmation_required"
+        assert nested_preview["notebooks_count"] == 1
+        assert nested_preview["notebooks"][0]["path"] == "Parent"
+
+        rag.append_message(sess["id"], "user", "Да, удали Parent")
+        nested_del = _parse(
+            await server.call_tool(
+                "batch_delete_notebooks",
+                {"folder_paths": ["Parent", "Parent/Child"], "confirm": True},
+            )
+        )
+        assert nested_del["status"] == "moved_to_trash"
+        assert nested_del["deleted_count"] == 1
+        assert nested_del["errors"] == []
+        assert not (vault_dir / "Parent").exists()
+
+

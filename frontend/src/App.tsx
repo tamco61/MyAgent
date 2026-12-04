@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type CSSProperties } from 'react';
 import { AlertCircle, X } from 'lucide-react';
 import {
-  createSession,
   getGraph,
   getProvider,
   getRagStats,
@@ -129,15 +128,12 @@ export function App() {
             });
           }
         } else {
-          const created = await createSession('Новый диалог');
-          if (!cancelled) {
-            hydrateChat({
-              skills: skillsRes.skills,
-              sessions: [created],
-              activeSessionId: created.id,
-              messages: [],
-            });
-          }
+          hydrateChat({
+            skills: skillsRes.skills,
+            sessions: [],
+            activeSessionId: null,
+            messages: [],
+          });
         }
       } catch (err) {
         if (!cancelled) {
@@ -369,6 +365,8 @@ export function App() {
           <ChatPanel
             sessions={chat.sessions}
             activeSessionId={chat.activeSessionId}
+            activeSessionNotebook={chat.activeSessionNotebook}
+            deletingSessionIds={chat.deletingSessionIds}
             messages={chat.messages}
             isStreaming={chat.isStreaming}
             provider={provider}
@@ -386,6 +384,7 @@ export function App() {
             onSelectSession={(id) => void chat.handleSelectSession(id)}
             onCreateSession={() => void chat.handleCreateSession()}
             onUpdateSession={chat.handleUpdateSession}
+            onChangeNotebook={chat.handleChangeSessionNotebook}
             onDeleteSession={(id) => void chat.handleDeleteSession(id)}
             onTogglePinSkill={chat.handleTogglePinSkill}
             onClearPinnedSkills={chat.clearPinnedSkills}
