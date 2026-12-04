@@ -336,7 +336,7 @@ export function Sidebar({
                   disabled={syncing}
                   title="Синхронизировать с диском (дерево файлов, RAG и граф)"
                   aria-label="Синхронизировать с диском"
-                  className="p-1 rounded-md text-slate-500 hover:text-slate-200 hover:bg-slate-800/70 transition cursor-pointer disabled:opacity-50"
+                  className="lg:hidden p-1 rounded-md text-slate-500 hover:text-slate-200 hover:bg-slate-800/70 transition cursor-pointer disabled:opacity-50"
                 >
                   <RefreshCw className={`w-3 h-3 ${syncing ? 'animate-spin text-cyan-400' : ''}`} />
                 </button>
