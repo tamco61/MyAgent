@@ -348,3 +348,16 @@ async def test_compact_history_with_llm_merges_and_handles_errors() -> None:
 
     failing_client = _FakeClient(should_fail=True)
     assert await _compact_history_with_llm(failing_client, "test-model", "old", delta) is None
+
+
+def test_settings_agent_max_turns_defaults_unlimited_and_parses_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AGENT_MAX_TURNS", raising=False)
+    assert Settings().agent_max_turns is None
+
+    monkeypatch.setenv("AGENT_MAX_TURNS", "50")
+    assert Settings().agent_max_turns == 50
+
+    for val in ("0", "unlimited", "off", "invalid"):
+        monkeypatch.setenv("AGENT_MAX_TURNS", val)
+        assert Settings().agent_max_turns is None
+

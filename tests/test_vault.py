@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from backend.vault import VaultManager, format_model_badge
+from backend.vault import VaultManager, format_model_badge, parse_frontmatter
 
 
 def test_vault_crud_wikilinks_and_backlinks(tmp_path: Path) -> None:
@@ -192,3 +192,67 @@ def test_author_model_badge_and_non_backfill_behavior(tmp_path: Path) -> None:
     by_id = {n["id"]: n for n in graph_nodes}
     assert by_id["Legacy/Old.md"]["author_model"] is None
     assert by_id["AI/Insight.md"]["author_model"] == "yandexgpt-5.1"
+
+
+def test_parse_frontmatter_inline_open_and_append_dedup(tmp_path: Path) -> None:
+    malformed = (
+        "---tags: [физика, космология, барионная-асимметрия, CP-нарушение]\n"
+        "---\n\n"
+        "# Проблема барионной асимметрии\n\n"
+        "Текст заметки.\n"
+    )
+    fm, body = parse_frontmatter(malformed)
+    assert fm["tags"] == ["физика", "космология", "барионная-асимметрия", "CP-нарушение"]
+    assert body.lstrip().startswith("# Проблема барионной асимметрии")
+
+    # Plain Markdown horizontal rules must NOT be parsed as frontmatter
+    plain = "---\nПросто разделитель без YAML.\n---\n"
+    plain_fm, plain_body = parse_frontmatter(plain)
+    assert plain_fm == {}
+    assert plain_body == plain
+
+    vault = VaultManager(tmp_path / "vault")
+    note_malformed = vault.append_to_note(
+        "Physics/Baryon_Test.md",
+        malformed,
+        tags=["физика", "нерешенные-проблемы"],
+    )
+    assert note_malformed["title"] == "Проблема барионной асимметрии"
+    assert "---tags:" not in note_malformed["body"]
+    assert note_malformed["content"].count("# Проблема барионной асимметрии") == 1
+    assert "# Baryon Test" not in note_malformed["content"]
+    assert set(note_malformed["tags"]) == {
+        "физика",
+        "космология",
+        "барионная-асимметрия",
+        "cp-нарушение",
+        "нерешенные-проблемы",
+    }
+
+    # Valid YAML frontmatter passed to append_to_note on a new note stays single & clean
+    valid_md = "---\ntitle: Квантовая гравитация\ntags: [физика, кванты]\n---\n\n# Квантовая гравитация\n\nДетали.\n"
+    note_valid = vault.append_to_note("Physics/QG_Test.md", valid_md, tags=["теория"])
+    assert note_valid["title"] == "Квантовая гравитация"
+    assert note_valid["content"].count("# Квантовая гравитация") == 1
+    assert set(note_valid["tags"]) == {"физика", "кванты", "теория"}
+
+
+def test_list_trash_includes_notes_and_notebooks(tmp_path: Path) -> None:
+    vault = VaultManager(tmp_path / "vault")
+    vault.write_note("Physics/Single.md", "# Single\n\nBody.\n")
+    vault.create_notebook("Archive/OldNotes", instructions="Archived rules.")
+    vault.write_note("Archive/OldNotes/Item1.md", "# Item 1\n\nOne.\n")
+    vault.write_note("Archive/OldNotes/Item2.md", "# Item 2\n\nTwo.\n")
+
+    trashed_note = vault.trash_note("Physics/Single.md")
+    trashed_nb = vault.trash_notebook("Archive/OldNotes")
+
+    items = vault.list_trash()
+    by_kind = {item["kind"]: item for item in items}
+    assert set(by_kind.keys()) == {"note", "notebook"}
+    assert by_kind["note"]["trash_path"] == trashed_note["trash_path"]
+    assert by_kind["note"]["original_path"] == "Physics/Single.md"
+    assert by_kind["notebook"]["trash_path"] == trashed_nb["trash_path"]
+    assert by_kind["notebook"]["original_path"] == "Archive/OldNotes"
+    assert by_kind["notebook"]["notes_count"] == 2
+

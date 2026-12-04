@@ -16,6 +16,7 @@ from backend.config import Settings
 from backend.rag import LocalEmbedder, RagEngine
 from backend.skills import SkillRegistry
 from backend.vault import (
+    FRONTMATTER_RE,
     VaultManager,
     dump_frontmatter,
     format_model_badge,
@@ -273,7 +274,7 @@ def write_or_update_note(
         if mode_norm in ("overwrite", "replace"):
             is_new = not _VAULT.resolve_path(note_path).is_file()
             fm, body = parse_frontmatter(content)
-            changed = False
+            changed = bool(fm and not FRONTMATTER_RE.match(content))
             if is_new and not fm.get("created_at"):
                 fm["created_at"] = datetime.now().astimezone().strftime("%Y-%m-%d")
                 changed = True
@@ -570,8 +571,35 @@ def delete_note(
 
 
 @mcp.tool()
+def list_trash(
+    kind: Annotated[str, "Filter trash items: 'all' (default), 'note', or 'notebook'"] = "all",
+    limit: Annotated[int, "Maximum number of items to return (default 50)"] = 50,
+) -> str:
+    """List soft-deleted notes and notebooks in vault/.trash/ so they can be restored."""
+    kind_norm = kind.strip().lower()
+    if kind_norm not in ("all", "note", "notebook"):
+        return json.dumps(
+            {"error": f"Unsupported kind: {kind!r}. Use 'all', 'note', or 'notebook'."},
+            ensure_ascii=False,
+        )
+    all_items = _VAULT.list_trash()
+    filtered = all_items if kind_norm == "all" else [it for it in all_items if it.get("kind") == kind_norm]
+    total_count = len(filtered)
+    safe_limit = max(1, min(200, int(limit)))
+    sliced = filtered[:safe_limit]
+    return _dumps(
+        {
+            "items": sliced,
+            "total_count": total_count,
+            "returned_count": len(sliced),
+            "truncated": len(sliced) < total_count,
+        }
+    )
+
+
+@mcp.tool()
 def restore_note(
-    trash_path: Annotated[str, "Path inside .trash/ returned by delete_note"],
+    trash_path: Annotated[str, "Path inside .trash/ returned by list_trash or delete_note"],
     target_path: Annotated[str, "Optional custom restore path inside vault"] = "",
 ) -> str:
     """Restore a soft-deleted note from vault/.trash/ and re-index it in RAG."""
@@ -723,7 +751,7 @@ def delete_notebook(
 
 @mcp.tool()
 def restore_notebook(
-    trash_path: Annotated[str, "Path inside .trash/ returned by delete_notebook"],
+    trash_path: Annotated[str, "Path inside .trash/ returned by list_trash or delete_notebook"],
     target_path: Annotated[str, "Optional custom restore folder path inside vault"] = "",
 ) -> str:
     """Restore a soft-deleted notebook folder from vault/.trash/ and re-index its notes in RAG."""
