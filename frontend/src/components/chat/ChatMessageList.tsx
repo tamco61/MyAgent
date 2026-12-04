@@ -27,6 +27,34 @@ interface ChatMessageListProps {
   }) => Promise<string>;
 }
 
+function formatTokenCount(n: number): string {
+  if (n >= 1000) {
+    return `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k`;
+  }
+  return String(n);
+}
+
+function formatUsageTooltip(usage: NonNullable<ChatMessage['usage']>): string {
+  const parts = [
+    `Всего: ${usage.total_tokens.toLocaleString('ru-RU')} ток.`,
+    `вход: ${usage.input_tokens.toLocaleString('ru-RU')}`,
+    `выход: ${usage.output_tokens.toLocaleString('ru-RU')}`,
+  ];
+  if (usage.cached_tokens) {
+    parts.push(`кэш: ${usage.cached_tokens.toLocaleString('ru-RU')}`);
+  }
+  if (usage.requests) {
+    parts.push(`шагов LLM: ${usage.requests}`);
+  }
+  if (usage.cleared_tool_outputs) {
+    parts.push(`сжато tool-ответов: ${usage.cleared_tool_outputs}`);
+  }
+  if (usage.compacted_messages) {
+    parts.push(`сжато реплик: ${usage.compacted_messages}`);
+  }
+  return parts.join(' · ');
+}
+
 export function ChatMessageList({
   messages,
   isStreaming,
@@ -118,12 +146,12 @@ export function ChatMessageList({
           </div>
         </div>
       ) : (
-        <div className={expanded ? 'max-w-3xl mx-auto w-full space-y-5' : 'w-full space-y-5'}>
+        <div className={expanded ? 'max-w-[var(--ui-reading-max-w)] mx-auto w-full space-y-5' : 'w-full space-y-5'}>
           {messages.map((msg) => {
             if (msg.role === 'user') {
               return (
                 <div key={msg.id} className="flex justify-end">
-                  <div className="max-w-[85%] rounded-2xl rounded-br-md bg-slate-800/85 text-slate-100 px-3.5 py-2 text-[13px] whitespace-pre-wrap leading-relaxed">
+                  <div className="max-w-[85%] rounded-2xl rounded-br-md bg-slate-800/85 text-slate-100 px-3.5 py-2 text-[length:var(--ui-chat-size)] whitespace-pre-wrap leading-relaxed">
                     {msg.content}
                   </div>
                 </div>
@@ -153,7 +181,11 @@ export function ChatMessageList({
                   msg.isStreaming && (
                     <div className="flex items-center gap-2 text-xs text-slate-400 py-1">
                       <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400" />
-                      <span>Думаю и проверяю Vault...</span>
+                      <span>
+                        {msg.compacting
+                          ? 'Сжимаю раннюю историю диалога...'
+                          : 'Думаю и проверяю Vault...'}
+                      </span>
                     </div>
                   )
                 )}
@@ -212,6 +244,18 @@ export function ChatMessageList({
                           <BookmarkPlus className="w-3 h-3" />
                           <span>В заметку</span>
                         </button>
+                        {msg.usage && msg.usage.total_tokens > 0 && (
+                          <span
+                            title={formatUsageTooltip(msg.usage)}
+                            className="ml-auto font-mono text-[10px] px-1.5 py-0.5 rounded bg-ui-input border border-slate-800/80 text-slate-400 tabular-nums"
+                          >
+                            {formatTokenCount(msg.usage.total_tokens)} tok
+                            {msg.usage.cleared_tool_outputs
+                              ? ` · −${msg.usage.cleared_tool_outputs} tool`
+                              : ''}
+                            {msg.usage.compacted_messages ? ' · сводка' : ''}
+                          </span>
+                        )}
                       </div>
                     ) : (
                       <SaveToNotePopover

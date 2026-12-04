@@ -1,9 +1,16 @@
 export type ProviderName = 'gemini' | 'yandex' | 'cloudru' | 'ollama' | 'custom';
 
+export type SettingsTab = 'appearance' | 'agents' | 'models';
+
 export interface ProviderPreset {
   id: ProviderName;
   label: string;
   default_model: string;
+  configured?: boolean;
+  masked_key?: string;
+  base_url?: string;
+  project?: string | null;
+  missing_hint?: string;
 }
 
 export interface ProviderStatus {
@@ -196,6 +203,16 @@ export interface ToolCallItem {
   status: 'running' | 'done';
 }
 
+export interface TokenUsage {
+  requests: number;
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  cached_tokens?: number;
+  cleared_tool_outputs?: number;
+  compacted_messages?: number;
+}
+
 export interface StoredChatMessage {
   id: number;
   session_id: string;
@@ -209,6 +226,7 @@ export interface StoredChatMessage {
     active_skills?: ActiveSkill[];
     provider?: string;
     model?: string;
+    usage?: TokenUsage;
     error?: boolean;
   };
   created_at: number;
@@ -222,9 +240,11 @@ export interface ChatMessage {
   citations: string[];
   active_skills: ActiveSkill[];
   isStreaming?: boolean;
+  compacting?: boolean;
   isError?: boolean;
   provider?: string;
   model?: string;
+  usage?: TokenUsage;
   created_at?: number;
 }
 
@@ -234,6 +254,12 @@ export type ChatStreamEvent =
       active_skills: ActiveSkill[];
       notebook_rules: string;
       context_files: string[];
+    }
+  | {
+      type: 'compaction';
+      status: 'running' | 'done' | 'skipped';
+      compacted_messages: number;
+      summary_chars?: number;
     }
   | {
       type: 'token';
@@ -269,6 +295,7 @@ export type ChatStreamEvent =
       active_skills: ActiveSkill[];
       provider?: string;
       model?: string;
+      usage?: TokenUsage;
     }
   | {
       type: 'error';

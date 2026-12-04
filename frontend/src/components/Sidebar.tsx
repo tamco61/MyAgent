@@ -144,7 +144,7 @@ export function Sidebar({
   ).map((m) => (m[1] ?? m[2] ?? '').trim());
 
   return (
-    <aside className="w-full flex-1 min-w-0 border-r border-slate-800/90 bg-[#0d1119] flex flex-col min-h-0 select-none">
+    <aside className="w-full flex-1 min-w-0 border-r border-slate-800/90 bg-ui-panel flex flex-col min-h-0 select-none">
       {/* Instant RAG / Vault Search */}
       <div className="h-11 shrink-0 px-2.5 border-b border-slate-800/80 flex items-center">
         <div className="relative w-full">
@@ -154,7 +154,7 @@ export function Sidebar({
             value={searchQuery}
             onChange={(e) => onSearchQueryChange(e.target.value)}
             placeholder="Поиск по Vault или #тег..."
-            className="w-full pl-8 pr-7 py-1.5 rounded-lg bg-[#090c12] border border-slate-800 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500/70 transition"
+            className="w-full pl-8 pr-7 py-1.5 rounded-lg bg-ui-input border border-slate-800 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500/70 transition"
           />
           {searchQuery && (
             <button
@@ -170,7 +170,7 @@ export function Sidebar({
       </div>
 
       {tagSuggestions.length > 0 && (
-        <div className="px-2.5 py-1.5 border-b border-slate-800/80 bg-[#0b0f17] flex flex-wrap gap-1">
+        <div className="px-2.5 py-1.5 border-b border-slate-800/80 bg-ui-panel flex flex-wrap gap-1">
           {tagSuggestions.map((item) => (
             <button
               key={item.tag}
@@ -242,7 +242,7 @@ export function Sidebar({
                       }
                     }}
                     placeholder="Название блокнота..."
-                    className="flex-1 min-w-0 px-2 py-1 rounded-md bg-[#090c12] border border-slate-700/80 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-emerald-500"
+                    className="flex-1 min-w-0 px-2 py-1 rounded-md bg-ui-input border border-slate-700/80 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-emerald-500"
                   />
                   <button
                     type="submit"
@@ -283,7 +283,7 @@ export function Sidebar({
       </div>
 
       {/* Footer: RAG Stats */}
-      <div className="shrink-0 px-2.5 py-2 border-t border-slate-800/80 bg-[#0b0f17] flex items-center justify-between gap-2 text-[11px] text-slate-400">
+      <div className="shrink-0 px-2.5 py-2 border-t border-slate-800/80 bg-ui-panel flex items-center justify-between gap-2 text-[11px] text-slate-400">
         <div className="flex items-center gap-1.5 min-w-0 truncate" title="Проиндексировано в локальном RAG">
           <Database className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
           <span className="truncate">

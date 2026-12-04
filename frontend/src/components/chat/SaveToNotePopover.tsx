@@ -103,7 +103,7 @@ export function SaveToNotePopover({
   return (
     <form
       onSubmit={handleSave}
-      className="mt-2 rounded-xl bg-[#0e131d] border border-slate-700/80 p-3 space-y-2.5 text-xs"
+      className="mt-2 rounded-xl bg-ui-header border border-slate-700/80 p-3 space-y-2.5 text-xs"
     >
       <div className="flex items-center justify-between">
         <span className="font-medium text-slate-200">Сохранить ответ в заметку</span>
@@ -144,7 +144,7 @@ export function SaveToNotePopover({
       </div>
 
       {targetMode === 'active' && activeNotePath ? (
-        <div className="text-[11px] font-mono text-slate-300 bg-[#090c12] border border-slate-800 rounded px-2.5 py-1.5 truncate">
+        <div className="text-[11px] font-mono text-slate-300 bg-ui-input border border-slate-800 rounded px-2.5 py-1.5 truncate">
           → {activeNotePath}
         </div>
       ) : (
@@ -156,7 +156,7 @@ export function SaveToNotePopover({
                 onChange={(e) => {
                   if (e.target.value !== '__custom__') setFolder(e.target.value);
                 }}
-                className="px-2 py-1.5 rounded-lg bg-[#090c12] border border-slate-700/80 text-[11px] text-slate-100 focus:outline-none focus:border-indigo-500"
+                className="px-2 py-1.5 rounded-lg bg-ui-input border border-slate-700/80 text-[11px] text-slate-100 focus:outline-none focus:border-indigo-500"
               >
                 <option value="">Корень Vault</option>
                 {folders.map((f) => (
@@ -172,7 +172,7 @@ export function SaveToNotePopover({
               value={folder}
               onChange={(e) => setFolder(e.target.value)}
               placeholder="Папка (необязательно)"
-              className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-[#090c12] border border-slate-700/80 text-[11px] text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+              className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-ui-input border border-slate-700/80 text-[11px] text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
             />
           </div>
           <input
@@ -180,7 +180,7 @@ export function SaveToNotePopover({
             value={noteTitle}
             onChange={(e) => setNoteTitle(e.target.value)}
             placeholder="Название заметки"
-            className="w-full px-2.5 py-1.5 rounded-lg bg-[#090c12] border border-slate-700/80 text-[11px] text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+            className="w-full px-2.5 py-1.5 rounded-lg bg-ui-input border border-slate-700/80 text-[11px] text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
           />
         </div>
       )}
@@ -191,7 +191,7 @@ export function SaveToNotePopover({
           value={heading}
           onChange={(e) => setHeading(e.target.value)}
           placeholder="Заголовок секции (необязательно)"
-          className="w-full px-2.5 py-1.5 rounded-lg bg-[#090c12] border border-slate-700/80 text-[11px] text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+          className="w-full px-2.5 py-1.5 rounded-lg bg-ui-input border border-slate-700/80 text-[11px] text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
         />
       </div>
 

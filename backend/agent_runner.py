@@ -12,13 +12,15 @@ import socket
 import sys
 import xml.etree.ElementTree as ET
 from collections.abc import AsyncIterator
+from datetime import datetime
 from typing import Any
 from urllib.parse import quote, urljoin, urlparse
 
 import httpx
-from agents import Agent, OpenAIChatCompletionsModel, Runner, function_tool, set_tracing_disabled
+from agents import Agent, OpenAIChatCompletionsModel, RunConfig, Runner, function_tool, set_tracing_disabled
 from agents.exceptions import MaxTurnsExceeded
 from agents.mcp import MCPServerStdio
+from agents.run import CallModelData, ModelInputData
 from openai.types.responses import ResponseTextDeltaEvent
 
 from backend.config import Settings
@@ -364,17 +366,13 @@ def _extract_citations_from_tool_output(
     return unique
 
 
-def _format_history_prompt(
+def _filter_clean_history(
     history: list[dict[str, Any]],
     current_message: str,
-    limit: int = 16,
-    total_char_budget: int = 36000,
-    per_msg_cap: int = 20000,
-) -> str:
-    """Build clean conversational input, skipping error turns/retries and preserving recent long reports."""
+) -> list[dict[str, Any]]:
+    """Remove failed assistant turns and their immediately retried duplicate user prompts."""
     if not history:
-        return current_message
-
+        return []
     skip_indices: set[int] = set()
     curr_norm = current_message.strip()
     for idx, msg in enumerate(history):
@@ -388,8 +386,18 @@ def _format_history_prompt(
                 )
                 if has_later_retry:
                     skip_indices.add(idx - 1)
+    return [m for idx, m in enumerate(history) if idx not in skip_indices]
 
-    clean_history = [m for idx, m in enumerate(history) if idx not in skip_indices]
+
+def _format_history_prompt(
+    history: list[dict[str, Any]],
+    current_message: str,
+    limit: int = 16,
+    total_char_budget: int = 36000,
+    per_msg_cap: int = 20000,
+) -> str:
+    """Build clean conversational input, skipping error turns/retries and preserving recent long reports."""
+    clean_history = _filter_clean_history(history, current_message)
     recent = clean_history[-limit:] if clean_history else []
     if not recent:
         return current_message
@@ -424,6 +432,436 @@ def _format_history_prompt(
     return "\n\n".join(lines)
 
 
+COMPACT_TRIGGER_MESSAGES = 14
+COMPACT_TRIGGER_CHARS = 28_000
+COMPACT_KEEP_RECENT = 8
+COMPACT_MIN_DELTA_MESSAGES = 6
+COMPACT_MIN_DELTA_CHARS = 8_000
+SUMMARY_MAX_CHARS = 3_500
+
+
+def _select_messages_for_compaction(
+    clean_history: list[dict[str, Any]],
+    existing_summary: str,
+    summary_until_msg_id: int,
+    *,
+    force: bool = False,
+    keep_recent: int = COMPACT_KEEP_RECENT,
+) -> tuple[list[dict[str, Any]], int]:
+    """Select unsummarized older turns eligible for LLM rolling compaction."""
+    if len(clean_history) <= keep_recent:
+        return [], summary_until_msg_id
+
+    older_pool = clean_history[:-keep_recent]
+    delta = [m for m in older_pool if int(m.get("id") or 0) > summary_until_msg_id]
+    if not delta:
+        return [], summary_until_msg_id
+
+    new_until_id = int(delta[-1].get("id") or summary_until_msg_id)
+    if force:
+        return delta, new_until_id
+
+    total_chars = sum(len(str(m.get("content") or "")) for m in clean_history)
+    if len(clean_history) < COMPACT_TRIGGER_MESSAGES and total_chars < COMPACT_TRIGGER_CHARS:
+        return [], summary_until_msg_id
+
+    delta_chars = sum(len(str(m.get("content") or "")) for m in delta)
+    if (
+        len(delta) >= COMPACT_MIN_DELTA_MESSAGES
+        or delta_chars >= COMPACT_MIN_DELTA_CHARS
+        or (not existing_summary.strip() and len(older_pool) >= 4)
+    ):
+        return delta, new_until_id
+    return [], summary_until_msg_id
+
+
+async def _compact_history_with_llm(
+    client: Any,
+    model_name: str,
+    existing_summary: str,
+    delta_messages: list[dict[str, Any]],
+) -> str | None:
+    """Summarize unsummarized older dialogue turns into a concise factual Russian Markdown digest."""
+    if not delta_messages:
+        return existing_summary.strip() or None
+
+    transcript_parts: list[str] = []
+    remaining = 22_000
+    for m in delta_messages:
+        role_label = "Пользователь" if m.get("role") == "user" else "Ассистент"
+        raw_text = str(m.get("content") or "").strip()
+        if not raw_text:
+            continue
+        cites = (m.get("meta") or {}).get("citations") or []
+        cite_str = f"\n[Заметки: {', '.join(str(c) for c in cites[:8])}]" if cites else ""
+        cap = min(3_500, remaining) - len(cite_str)
+        if cap < 150:
+            break
+        snippet = raw_text if len(raw_text) <= cap else (raw_text[: cap - 20] + "\n...[сокращено]...")
+        entry = f"**{role_label}:** {snippet}{cite_str}"
+        transcript_parts.append(entry)
+        remaining -= len(entry)
+
+    if not transcript_parts:
+        return existing_summary.strip() or None
+
+    prev_block = (
+        f"### Предыдущая сводка диалога (нужно обновить и объединить без дублей):\n{existing_summary.strip()}\n\n"
+        if existing_summary.strip()
+        else ""
+    )
+    user_prompt = (
+        f"{prev_block}"
+        f"### Новые реплики для включения в сводку:\n"
+        + "\n\n".join(transcript_parts)
+        + f"\n\nСоставь единую компактную фактическую сводку на русском языке (максимум {SUMMARY_MAX_CHARS} символов) строго по 4 пунктам:\n"
+        "1. **Цель и тема диалога**\n"
+        "2. **Ключевые факты, выводы и принятые решения**\n"
+        "3. **Затронутые заметки и блокноты** (сохраняй точные пути файлов и термины)\n"
+        "4. **Ограничения, предпочтения и открытые вопросы**\n\n"
+        "Без воды и вводных слов — только сжатая суть для продолжения работы агента."
+    )
+    compact_messages = [
+        {
+            "role": "system",
+            "content": "Ты — модуль сжатия контекста диалога. Сохраняй точные пути заметок, числа, термины и решения.",
+        },
+        {"role": "user", "content": user_prompt},
+    ]
+
+    try:
+        try:
+            resp = await asyncio.wait_for(
+                client.chat.completions.create(
+                    model=model_name,
+                    messages=compact_messages,
+                    temperature=0.2,
+                    max_tokens=1000,
+                ),
+                timeout=35.0,
+            )
+        except Exception as first_exc:
+            if "temperature" in str(first_exc).lower():
+                resp = await asyncio.wait_for(
+                    client.chat.completions.create(
+                        model=model_name,
+                        messages=compact_messages,
+                        max_tokens=1000,
+                    ),
+                    timeout=35.0,
+                )
+            else:
+                raise
+        choices = getattr(resp, "choices", None) or []
+        text = str(getattr(getattr(choices[0], "message", None), "content", "") or "").strip() if choices else ""
+        if not text:
+            return None
+        if len(text) > SUMMARY_MAX_CHARS:
+            text = text[: SUMMARY_MAX_CHARS - 3].rstrip() + "..."
+        return text
+    except Exception:
+        return None
+
+
+async def compact_session_history(
+    *,
+    settings: Settings,
+    rag: RagEngine,
+    session_id: str,
+    force: bool = True,
+) -> dict[str, Any]:
+    """Run LLM compaction for a session on demand and persist updated summary in SQLite."""
+    session_info = rag.get_session(session_id)
+    if not session_info:
+        raise FileNotFoundError(f"Session not found: {session_id}")
+
+    provider_cfg = settings.resolve_provider()
+    if not provider_cfg["configured"]:
+        raise ValueError(provider_cfg["missing_hint"])
+
+    existing_summary = (session_info.get("summary") or "").strip()
+    summary_until_id = int(session_info.get("summary_until_msg_id") or 0)
+    clean_history = _filter_clean_history(rag.get_session_messages(session_id), "")
+    delta, new_until_id = _select_messages_for_compaction(
+        clean_history,
+        existing_summary,
+        summary_until_id,
+        force=force,
+    )
+    if not delta:
+        return {
+            "session_id": session_id,
+            "compacted_messages": 0,
+            "summary": existing_summary,
+            "summary_until_msg_id": summary_until_id,
+            "summary_chars": len(existing_summary),
+        }
+
+    client, model_name = settings.create_openai_client()
+    try:
+        new_summary = await _compact_history_with_llm(client, model_name, existing_summary, delta)
+        if not new_summary:
+            raise RuntimeError("Не удалось сжать историю диалога через текущую модель.")
+        rag.update_session_summary(session_id, new_summary, new_until_id)
+        return {
+            "session_id": session_id,
+            "compacted_messages": len(delta),
+            "summary": new_summary,
+            "summary_until_msg_id": new_until_id,
+            "summary_chars": len(new_summary),
+        }
+    finally:
+        await client.close()
+
+
+def _build_chat_input_messages(
+    history: list[dict[str, Any]],
+    current_message: str,
+    limit: int = 16,
+    total_char_budget: int = 32000,
+    per_msg_cap: int = 16000,
+    session_summary: str = "",
+    summary_until_msg_id: int = 0,
+) -> list[dict[str, str]]:
+    """Build native role-separated message array with persistent LLM summary and fallback digest."""
+    clean_history = _filter_clean_history(history, current_message)
+    if summary_until_msg_id > 0:
+        clean_history = [m for m in clean_history if int(m.get("id") or 0) > summary_until_msg_id]
+
+    clean_summary = session_summary.strip()
+    messages: list[dict[str, str]] = []
+    if clean_summary:
+        messages.append(
+            {
+                "role": "user",
+                "content": f"[Сводка ранней части диалога (автокомпакция)]\n{clean_summary}",
+            }
+        )
+        messages.append(
+            {
+                "role": "assistant",
+                "content": "Принято, опираюсь на эту сводку ранней части диалога и продолжаю обсуждение.",
+            }
+        )
+
+    if not clean_history:
+        messages.append({"role": "user", "content": current_message})
+        return messages
+
+    candidate_start = max(0, len(clean_history) - limit)
+    retained_rev: list[tuple[int, dict[str, str]]] = []
+    remaining = total_char_budget
+
+    for idx in range(len(clean_history) - 1, candidate_start - 1, -1):
+        msg = clean_history[idx]
+        role = "user" if msg.get("role") == "user" else "assistant"
+        raw_text = str(msg.get("content") or "").strip()
+        if not raw_text:
+            continue
+
+        suffix = ""
+        prefix = ""
+        if role == "assistant":
+            mid = msg.get("id")
+            if mid:
+                prefix = f"[msg_id={mid}] "
+            cites = (msg.get("meta") or {}).get("citations") or []
+            if cites:
+                suffix = "\n[Заметки: " + ", ".join(str(c) for c in cites[:8]) + "]"
+
+        budget_for_body = min(per_msg_cap, remaining) - len(prefix) - len(suffix)
+        if budget_for_body < 200:
+            break
+        if len(raw_text) > budget_for_body:
+            body = raw_text[: budget_for_body - 24] + "\n...[сокращено]..."
+        else:
+            body = raw_text
+        content = f"{prefix}{body}{suffix}"
+        remaining -= len(content)
+        retained_rev.append((idx, {"role": role, "content": content}))
+
+    retained_indices = {idx for idx, _ in retained_rev}
+    dropped = [m for i, m in enumerate(clean_history) if i not in retained_indices]
+
+    if dropped:
+        digest_lines: list[str] = []
+        digest_chars = 0
+        for m in dropped:
+            raw_text = str(m.get("content") or "").strip()
+            first_line = next((ln.strip() for ln in raw_text.splitlines() if ln.strip()), "")
+            snippet = first_line[:140] + ("…" if len(first_line) > 140 else "")
+            if m.get("role") == "user":
+                line = f"- Пользователь: {snippet}"
+            else:
+                cites = (m.get("meta") or {}).get("citations") or []
+                cite_note = f" [заметки: {', '.join(str(c) for c in cites[:4])}]" if cites else ""
+                line = f"- Ассистент: {snippet}{cite_note}"
+            if digest_chars + len(line) + 1 > 2400:
+                digest_lines.append(f"- *(и ещё {len(dropped) - len(digest_lines)} ранних реплик)*")
+                break
+            digest_lines.append(line)
+            digest_chars += len(line) + 1
+
+        if digest_lines:
+            messages.append(
+                {
+                    "role": "user",
+                    "content": "[Сводка ранних сообщений диалога]\n" + "\n".join(digest_lines),
+                }
+            )
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": "Принято, учитываю ранний контекст диалога и упомянутые заметки.",
+                }
+            )
+
+    for _, item in reversed(retained_rev):
+        messages.append(item)
+
+    messages.append({"role": "user", "content": current_message})
+    return messages
+
+
+def _estimate_context_char_budget(provider: str, model: str) -> int:
+    """Return conservative working character budget before aggressive tool-result clearing triggers."""
+    prov = (provider or "").strip().lower()
+    if prov in ("ollama", "yandex"):
+        return 52_000
+    if prov in ("cloudru", "custom"):
+        return 130_000
+    return 220_000
+
+
+def _compact_tool_output_stub(raw_output: Any, tool_name: str = "") -> str:
+    """Distill bulky historical tool outputs into compact structured references to avoid context rot."""
+    text = _unwrap_mcp_output_text(raw_output).strip()
+    try:
+        parsed = json.loads(text)
+    except Exception:
+        parsed = None
+
+    if isinstance(parsed, dict):
+        if "content" in parsed and "path" in parsed:
+            return json.dumps(
+                {
+                    "path": parsed.get("path"),
+                    "title": parsed.get("title"),
+                    "total_chars": parsed.get("total_chars", len(str(parsed.get("content") or ""))),
+                    "compacted": True,
+                    "note": "Содержимое заметки сжато после обработки; при необходимости вызови read_note повторно.",
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+        if isinstance(parsed.get("notes"), list):
+            sample_paths = [
+                n.get("path")
+                for n in parsed["notes"][:8]
+                if isinstance(n, dict) and n.get("path")
+            ]
+            return json.dumps(
+                {
+                    "total_count": parsed.get("total_count", len(parsed["notes"])),
+                    "returned": len(parsed["notes"]),
+                    "compacted": True,
+                    "sample_paths": sample_paths,
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+        if isinstance(parsed.get("hits"), list):
+            matched_paths = list(
+                dict.fromkeys(
+                    str(h["note_path"])
+                    for h in parsed["hits"]
+                    if isinstance(h, dict) and h.get("note_path")
+                )
+            )
+            return json.dumps(
+                {
+                    "query": parsed.get("query"),
+                    "hits_count": len(parsed["hits"]),
+                    "compacted": True,
+                    "matched_paths": matched_paths,
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+
+    prefix = f"[{tool_name}] " if tool_name else ""
+    return f"{prefix}{text[:450]}\n...[сжато для экономии контекста]..."
+
+
+def _make_context_compaction_filter(char_budget: int, keep_recent_tools: int = 3):
+    """Create a RunConfig call_model_input_filter that clears older bulky tool results in-flight."""
+    stats: dict[str, int] = {"cleared_tool_outputs": 0}
+
+    def _filter(call_data: CallModelData) -> ModelInputData:
+        raw_items = list(call_data.model_data.input)
+        instructions = call_data.model_data.instructions
+
+        name_by_call_id: dict[str, str] = {}
+        tool_output_indices: list[int] = []
+        total_chars = len(instructions or "")
+
+        for idx, item in enumerate(raw_items):
+            if isinstance(item, dict):
+                total_chars += len(str(item))
+                itype = item.get("type")
+                if itype == "function_call" and item.get("call_id"):
+                    name_by_call_id[str(item["call_id"])] = str(item.get("name") or "")
+                elif itype == "function_call_output":
+                    tool_output_indices.append(idx)
+            else:
+                total_chars += len(str(item))
+
+        if len(tool_output_indices) <= keep_recent_tools:
+            return ModelInputData(input=raw_items, instructions=instructions)
+
+        over_budget = total_chars > char_budget
+        threshold = 400 if over_budget else 1200
+        new_items = list(raw_items)
+
+        for idx in tool_output_indices[:-keep_recent_tools]:
+            item = new_items[idx]
+            if not isinstance(item, dict):
+                continue
+            out_text = _unwrap_mcp_output_text(item.get("output"))
+            if (
+                len(out_text) > threshold
+                and '"compacted":true' not in out_text
+                and "...[сжато" not in out_text
+            ):
+                tname = name_by_call_id.get(str(item.get("call_id") or ""), "")
+                stub = _compact_tool_output_stub(item.get("output"), tool_name=tname)
+                new_items[idx] = {**item, "output": stub}
+                stats["cleared_tool_outputs"] += 1
+
+        return ModelInputData(input=new_items, instructions=instructions)
+
+    return _filter, stats
+
+
+def _extract_usage_summary(result: Any, compaction_stats: dict[str, int]) -> dict[str, int]:
+    """Extract token and request usage counters from RunResultStreaming."""
+    u = getattr(getattr(result, "context_wrapper", None), "usage", None)
+    details = getattr(u, "input_tokens_details", None) if u else None
+    cached = int(getattr(details, "cached_tokens", 0) or 0) if details else 0
+    return {
+        "requests": int(getattr(u, "requests", 0) or 0) if u else 0,
+        "input_tokens": int(getattr(u, "input_tokens", 0) or 0) if u else 0,
+        "output_tokens": int(getattr(u, "output_tokens", 0) or 0) if u else 0,
+        "total_tokens": int(getattr(u, "total_tokens", 0) or 0) if u else 0,
+        "cached_tokens": cached,
+        "cleared_tool_outputs": int(compaction_stats.get("cleared_tool_outputs", 0)),
+        "compacted_messages": int(compaction_stats.get("compacted_messages", 0)),
+    }
+
+
+_RU_WEEKDAYS = ("понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
+
+
 def _build_system_instructions(
     specialization: dict[str, Any],
     active_note: str | None,
@@ -433,6 +871,7 @@ def _build_system_instructions(
     vault_notes: list[dict[str, Any]] | None = None,
     session_id: str | None = None,
     session_notebook: str | None = None,
+    now: datetime | None = None,
 ) -> str:
     nb_clean = (session_notebook or "").strip().strip("/").replace("\\", "/")
     effective_scope = scope_paths if scope_paths else ([nb_clean] if nb_clean else [])
@@ -441,7 +880,16 @@ def _build_system_instructions(
     def _in_nb(path: str) -> bool:
         return path == nb_clean or path.startswith(f"{nb_clean}/")
 
-    focus_lines = []
+    curr_dt = now if now is not None else datetime.now().astimezone()
+    tz_label = curr_dt.tzname() or curr_dt.strftime("%z") or "local"
+    date_iso = curr_dt.strftime("%Y-%m-%d")
+    time_hm = curr_dt.strftime("%H:%M")
+    weekday_ru = _RU_WEEKDAYS[curr_dt.weekday()]
+
+    focus_lines = [
+        f"- Текущие локальные дата и время: `{date_iso} {time_hm} {tz_label}` ({weekday_ru}, ISO-дата: `{date_iso}`). "
+        f"Всегда опирайся на эту реальную дату (или вызывай инструмент `get_current_datetime`) — никогда не придумывай дату наугад."
+    ]
     if session_id:
         focus_lines.append(f"- ID текущей сессии чата: `{session_id}`")
     if nb_clean:
@@ -512,13 +960,13 @@ def _build_system_instructions(
 7. Если тема в ходе диалога резко сменилась на дисциплину вне активных ролей, подгрузи нужную роль через `get_skill_instructions`.
 8. Стиль общения: живой интеллектуальный собеседник на языке пользователя (обычно русский) — с причинно-следственными цепочками, разными точками зрения и 1–2 интересными вопросами/развилками для продолжения диалога, а не сухой пересказ энциклопедии.
 
+{specialization.get("compiled_instructions", "")}
+
 {manifest_heading}
 {manifest_block}
 
 ### Текущий фокус интерфейса
 {chr(10).join(focus_lines)}
-
-{specialization.get("compiled_instructions", "")}
 """.strip()
 
 
@@ -599,6 +1047,42 @@ async def stream_agent_turn(
     client, model_name = settings.create_openai_client()
     llm_model = OpenAIChatCompletionsModel(model=model_name, openai_client=client)
 
+    existing_summary = (session_info.get("summary") or "").strip() if session_info else ""
+    summary_until_id = int(session_info.get("summary_until_msg_id") or 0) if session_info else 0
+    compacted_count = 0
+
+    delta_for_compaction, new_until_id = _select_messages_for_compaction(
+        _filter_clean_history(history_before, user_message),
+        existing_summary,
+        summary_until_id,
+    )
+    if delta_for_compaction:
+        yield {
+            "type": "compaction",
+            "status": "running",
+            "compacted_messages": len(delta_for_compaction),
+        }
+        new_summary = await _compact_history_with_llm(
+            client, model_name, existing_summary, delta_for_compaction
+        )
+        if new_summary:
+            rag.update_session_summary(session_id, new_summary, new_until_id)
+            existing_summary = new_summary
+            summary_until_id = new_until_id
+            compacted_count = len(delta_for_compaction)
+            yield {
+                "type": "compaction",
+                "status": "done",
+                "compacted_messages": compacted_count,
+                "summary_chars": len(new_summary),
+            }
+        else:
+            yield {
+                "type": "compaction",
+                "status": "skipped",
+                "compacted_messages": 0,
+            }
+
     vault_notes = vault.list_notes(include_context=False)
     instructions = _build_system_instructions(
         specialization=specialization,
@@ -610,7 +1094,15 @@ async def stream_agent_turn(
         session_id=session_id,
         session_notebook=session_notebook or None,
     )
-    prompt_input = _format_history_prompt(history_before, user_message)
+    input_messages = _build_chat_input_messages(
+        history_before,
+        user_message,
+        session_summary=existing_summary,
+        summary_until_msg_id=summary_until_id,
+    )
+    char_budget = _estimate_context_char_budget(provider_cfg["provider"], provider_cfg["model"])
+    compaction_filter, compaction_stats = _make_context_compaction_filter(char_budget=char_budget)
+    compaction_stats["compacted_messages"] = compacted_count
 
     tools = [web_search, fetch_webpage] if enable_web else []
     tool_calls_log: list[dict[str, Any]] = []
@@ -628,7 +1120,12 @@ async def stream_agent_turn(
             mcp_servers=[mcp_server],
         )
 
-        result = Runner.run_streamed(starting_agent=agent, input=prompt_input, max_turns=30)
+        result = Runner.run_streamed(
+            starting_agent=agent,
+            input=input_messages,  # type: ignore[arg-type]
+            max_turns=30,
+            run_config=RunConfig(call_model_input_filter=compaction_filter),
+        )
         async for event in result.stream_events():
             if event.type == "raw_response_event":
                 data = event.data
@@ -705,6 +1202,7 @@ async def stream_agent_turn(
             if full_text:
                 yield {"type": "token", "delta": full_text}
 
+        usage_summary = _extract_usage_summary(result, compaction_stats)
         saved = rag.append_message(
             session_id=session_id,
             role="assistant",
@@ -715,6 +1213,7 @@ async def stream_agent_turn(
                 "active_skills": specialization["active_skills"],
                 "provider": provider_cfg["provider"],
                 "model": provider_cfg["model"],
+                "usage": usage_summary,
             },
         )
         yield {
@@ -726,6 +1225,7 @@ async def stream_agent_turn(
             "active_skills": specialization["active_skills"],
             "provider": provider_cfg["provider"],
             "model": provider_cfg["model"],
+            "usage": usage_summary,
         }
 
     except MaxTurnsExceeded:

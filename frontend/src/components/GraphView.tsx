@@ -226,6 +226,14 @@ export function GraphView({
     scheduleRenderRef.current();
   }, [activeNotePath, scopePaths, citedPaths, includeSemantic, viewDim, autoRotate]);
 
+  useEffect(() => {
+    const onAppearanceChange = () => {
+      scheduleRenderRef.current();
+    };
+    window.addEventListener('synapse:appearance-change', onAppearanceChange);
+    return () => window.removeEventListener('synapse:appearance-change', onAppearanceChange);
+  }, []);
+
   // ResizeObserver for crisp high-DPI canvas
   useEffect(() => {
     const container = containerRef.current;
@@ -582,7 +590,7 @@ export function GraphView({
   const edgeCount = graphData?.edges.length ?? 0;
 
   return (
-    <div ref={containerRef} className="relative w-full h-full bg-[#090c12] overflow-hidden select-none">
+    <div ref={containerRef} className="relative w-full h-full bg-ui-input overflow-hidden select-none">
       <canvas
         ref={canvasRef}
         onPointerDown={handlePointerDown}
@@ -613,7 +621,7 @@ export function GraphView({
       {/* Responsive Top Overlay Controls (no overlap at 1024px) */}
       <div className="absolute top-3 left-3 right-3 flex flex-wrap items-center justify-between gap-2 pointer-events-none">
         <div className="flex flex-wrap items-center gap-2 pointer-events-auto">
-          <div className="px-2.5 py-1 rounded-lg bg-[#0f1420]/90 border border-slate-800 text-[11px] text-slate-300 backdrop-blur">
+          <div className="px-2.5 py-1 rounded-lg bg-ui-header/90 border border-slate-800 text-[11px] text-slate-300 backdrop-blur">
             Узлов: <strong className="text-slate-100">{nodeCount}</strong> · Связей:{' '}
             <strong className="text-slate-100">{edgeCount}</strong>
           </div>
@@ -622,7 +630,7 @@ export function GraphView({
           <div
             role="group"
             aria-label="Режим отображения графа"
-            className="inline-flex items-center p-0.5 rounded-lg bg-[#0f1420]/90 border border-slate-800 text-[11px] backdrop-blur"
+            className="inline-flex items-center p-0.5 rounded-lg bg-ui-header/90 border border-slate-800 text-[11px] backdrop-blur"
           >
             <button
               type="button"
@@ -657,7 +665,7 @@ export function GraphView({
             className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] backdrop-blur transition cursor-pointer ${
               includeSemantic
                 ? 'bg-indigo-500/20 border-indigo-400/45 text-indigo-200'
-                : 'bg-[#0f1420]/90 border-slate-800 text-slate-400 hover:text-slate-200'
+                : 'bg-ui-header/90 border-slate-800 text-slate-400 hover:text-slate-200'
             }`}
             title="Показать/скрыть семантические мосты из локальных RAG-эмбеддингов"
           >
@@ -669,7 +677,7 @@ export function GraphView({
             type="button"
             onClick={onRefresh}
             disabled={loading}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#0f1420]/90 hover:bg-slate-800 border border-slate-800 text-[11px] text-slate-300 backdrop-blur cursor-pointer disabled:opacity-50"
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-ui-header/90 hover:bg-slate-800 border border-slate-800 text-[11px] text-slate-300 backdrop-blur cursor-pointer disabled:opacity-50"
             title="Обновить граф"
           >
             <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin text-cyan-400' : ''}`} />
@@ -691,7 +699,7 @@ export function GraphView({
               className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] backdrop-blur transition cursor-pointer ${
                 autoRotate
                   ? 'bg-indigo-500/20 border-indigo-400/45 text-indigo-200'
-                  : 'bg-[#0f1420]/90 border-slate-800 text-slate-400 hover:text-slate-200'
+                  : 'bg-ui-header/90 border-slate-800 text-slate-400 hover:text-slate-200'
               }`}
               title="Автоматическое орбитальное вращение 3D-графа"
             >
@@ -702,7 +710,7 @@ export function GraphView({
         </div>
 
         {/* Zoom Controls */}
-        <div className="flex items-center gap-1 bg-[#0f1420]/90 border border-slate-800 rounded-lg p-1 backdrop-blur pointer-events-auto ml-auto">
+        <div className="flex items-center gap-1 bg-ui-header/90 border border-slate-800 rounded-lg p-1 backdrop-blur pointer-events-auto ml-auto">
           <button
             type="button"
             onClick={() => zoomBy(1.18)}
@@ -734,7 +742,7 @@ export function GraphView({
       </div>
 
       {/* Bottom-Left Legend */}
-      <div className="absolute bottom-3 left-3 max-w-xs rounded-xl bg-[#0f1420]/90 border border-slate-800/90 backdrop-blur px-3 py-2.5 text-[11px] text-slate-300 space-y-2 pointer-events-none">
+      <div className="absolute bottom-3 left-3 max-w-xs rounded-xl bg-ui-header/90 border border-slate-800/90 backdrop-blur px-3 py-2.5 text-[11px] text-slate-300 space-y-2 pointer-events-none">
         {legendFolders.length > 0 && (
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
             {legendFolders.map((folder) => {
@@ -790,7 +798,7 @@ export function GraphView({
             left: Math.min(sizeRef.current.width - 240, Math.max(12, hovered.screenX + 14)),
             top: Math.min(sizeRef.current.height - 110, Math.max(12, hovered.screenY + 14)),
           }}
-          className="absolute z-20 w-56 rounded-xl bg-[#131824]/95 border border-slate-700/80 shadow-xl p-2.5 pointer-events-none backdrop-blur"
+          className="absolute z-20 w-56 rounded-xl bg-ui-elevated/95 border border-slate-700/80 shadow-xl p-2.5 pointer-events-none backdrop-blur"
         >
           <div className="flex items-center gap-1.5 mb-1">
             <span

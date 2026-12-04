@@ -60,12 +60,12 @@ export function ToolTraceAccordion({ toolCalls }: { toolCalls: ChatMessage['tool
                 </span>
               </div>
               {tc.arguments && (
-                <div className="font-mono text-[10px] text-slate-400 bg-[#090c12] rounded px-2 py-1 overflow-x-auto whitespace-pre-wrap break-all">
+                <div className="font-mono text-[10px] text-slate-400 bg-ui-input rounded px-2 py-1 overflow-x-auto whitespace-pre-wrap break-all">
                   {tc.arguments}
                 </div>
               )}
               {tc.output_preview && (
-                <div className="font-mono text-[10px] text-slate-400/90 bg-[#070a0f] border border-slate-800/60 rounded px-2 py-1 max-h-24 overflow-y-auto whitespace-pre-wrap break-words">
+                <div className="font-mono text-[10px] text-slate-400/90 bg-ui-input border border-slate-800/60 rounded px-2 py-1 max-h-24 overflow-y-auto whitespace-pre-wrap break-words">
                   {tc.output_preview}
                 </div>
               )}

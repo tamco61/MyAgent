@@ -31,6 +31,57 @@ export interface GraphRenderOptions {
   citedSet: Set<string>;
 }
 
+export interface GraphThemeTokens {
+  center: string;
+  edge: string;
+  grid: string;
+  label: string;
+  labelActive: string;
+  halo: string;
+  nodeStroke: string;
+  link: string;
+  linkActive: string;
+  accentRgb: string;
+  fontSans: string;
+  isLight: boolean;
+}
+
+export function readGraphTheme(): GraphThemeTokens {
+  if (typeof document === 'undefined') {
+    return {
+      center: '#0e1322',
+      edge: '#070a10',
+      grid: 'rgba(148, 163, 184, 0.08)',
+      label: '#cbd5e1',
+      labelActive: '#f8fafc',
+      halo: 'rgba(11, 14, 20, 0.92)',
+      nodeStroke: '#0b0e14',
+      link: 'rgba(148, 163, 184, 0.5)',
+      linkActive: 'rgba(226, 232, 240, 0.85)',
+      accentRgb: '99, 102, 241',
+      fontSans: 'Inter, system-ui, sans-serif',
+      isLight: false,
+    };
+  }
+  const root = document.documentElement;
+  const st = getComputedStyle(root);
+  const get = (v: string, fb: string) => st.getPropertyValue(v).trim() || fb;
+  return {
+    center: get('--ui-graph-center', '#0e1322'),
+    edge: get('--ui-graph-edge', '#070a10'),
+    grid: get('--ui-graph-grid', 'rgba(148, 163, 184, 0.08)'),
+    label: get('--ui-graph-label', '#cbd5e1'),
+    labelActive: get('--ui-graph-label-active', '#f8fafc'),
+    halo: get('--ui-graph-halo', 'rgba(11, 14, 20, 0.92)'),
+    nodeStroke: get('--ui-graph-node-stroke', '#0b0e14'),
+    link: get('--ui-graph-link', 'rgba(148, 163, 184, 0.5)'),
+    linkActive: get('--ui-graph-link-active', 'rgba(226, 232, 240, 0.85)'),
+    accentRgb: get('--ui-accent-rgb', '99, 102, 241'),
+    fontSans: get('--ui-font-sans', 'Inter, system-ui, sans-serif'),
+    isLight: root.dataset.theme === 'paper',
+  };
+}
+
 export function hashSeed(str: string): number {
   let h = 2166136261;
   for (let i = 0; i < str.length; i++) {
@@ -194,6 +245,7 @@ export function renderGraphFrame(
 ): void {
   const { width, height } = opts.size;
   const { panX, panY, zoom } = opts.camera;
+  const theme = readGraphTheme();
 
   ctx.save();
   ctx.setTransform(opts.dpr, 0, 0, opts.dpr, 0, 0);
@@ -202,7 +254,7 @@ export function renderGraphFrame(
   // Subtle dot background grid
   const gridStep = 32 * zoom;
   if (gridStep > 12) {
-    ctx.fillStyle = 'rgba(148, 163, 184, 0.08)';
+    ctx.fillStyle = theme.grid;
     const offX = ((panX % gridStep) + gridStep) % gridStep;
     const offY = ((panY % gridStep) + gridStep) % gridStep;
     for (let gx = offX; gx < width; gx += gridStep) {
@@ -239,17 +291,17 @@ export function renderGraphFrame(
       ctx.setLineDash([5 / zoom, 5 / zoom]);
       ctx.strokeStyle = isRelated
         ? hoveredNode
-          ? 'rgba(129, 140, 248, 0.9)'
-          : 'rgba(129, 140, 248, 0.45)'
-        : 'rgba(129, 140, 248, 0.1)';
+          ? `rgba(${theme.accentRgb}, 0.9)`
+          : `rgba(${theme.accentRgb}, 0.48)`
+        : `rgba(${theme.accentRgb}, 0.12)`;
       ctx.lineWidth = (isRelated && hoveredNode ? 1.8 : 1.2) / zoom;
     } else {
       ctx.setLineDash([]);
       ctx.strokeStyle = isRelated
         ? hoveredNode
-          ? 'rgba(226, 232, 240, 0.85)'
-          : 'rgba(148, 163, 184, 0.5)'
-        : 'rgba(148, 163, 184, 0.1)';
+          ? theme.linkActive
+          : theme.link
+        : theme.grid;
       ctx.lineWidth = (isRelated && hoveredNode ? 2.0 : 1.45) / zoom;
     }
 
@@ -307,9 +359,9 @@ export function renderGraphFrame(
     if (isScoped) {
       ctx.beginPath();
       ctx.arc(node.x, node.y, node.r + 4.5, 0, Math.PI * 2);
-      ctx.strokeStyle = 'rgba(99, 102, 241, 0.95)';
+      ctx.strokeStyle = `rgba(${theme.accentRgb}, 0.95)`;
       ctx.lineWidth = 2 / zoom;
-      ctx.shadowColor = 'rgba(99, 102, 241, 0.65)';
+      ctx.shadowColor = `rgba(${theme.accentRgb}, 0.65)`;
       ctx.shadowBlur = 10;
       ctx.stroke();
       ctx.shadowBlur = 0;
@@ -318,7 +370,7 @@ export function renderGraphFrame(
     if (isActive || isHovered) {
       ctx.beginPath();
       ctx.arc(node.x, node.y, node.r + 3, 0, Math.PI * 2);
-      ctx.strokeStyle = '#f8fafc';
+      ctx.strokeStyle = theme.labelActive;
       ctx.lineWidth = 2.2 / zoom;
       ctx.shadowColor = node.color;
       ctx.shadowBlur = 16;
@@ -338,13 +390,13 @@ export function renderGraphFrame(
     ctx.shadowBlur = 0;
 
     ctx.lineWidth = 1.4 / zoom;
-    ctx.strokeStyle = '#0b0e14';
+    ctx.strokeStyle = theme.nodeStroke;
     ctx.stroke();
 
     // Label
     if (zoom >= 0.55 || isActive || isHovered || isScoped || isCited) {
       const fontSize = Math.max(9.5, Math.min(13, 11.5 / Math.sqrt(zoom)));
-      ctx.font = `${isActive || isHovered ? '600' : '500'} ${fontSize}px Inter, system-ui, sans-serif`;
+      ctx.font = `${isActive || isHovered ? '600' : '500'} ${fontSize}px ${theme.fontSans}`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'top';
       const shortLabel =
@@ -352,9 +404,9 @@ export function renderGraphFrame(
       const ty = node.y + node.r + 5;
       // Crisp text halo
       ctx.lineWidth = 3 / zoom;
-      ctx.strokeStyle = 'rgba(11, 14, 20, 0.9)';
+      ctx.strokeStyle = theme.halo;
       ctx.strokeText(shortLabel, node.x, ty);
-      ctx.fillStyle = isActive || isHovered ? '#f8fafc' : '#cbd5e1';
+      ctx.fillStyle = isActive || isHovered ? theme.labelActive : theme.label;
       ctx.fillText(shortLabel, node.x, ty);
     }
 

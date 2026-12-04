@@ -150,9 +150,9 @@ export function RoleModal({
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
     >
-      <div className="w-full max-w-lg rounded-2xl bg-[#121722] border border-slate-700/80 shadow-2xl overflow-hidden flex flex-col max-h-[88vh]">
+      <div className="w-full max-w-lg rounded-2xl bg-ui-elevated border border-slate-700/80 shadow-2xl overflow-hidden flex flex-col max-h-[88vh]">
         <div className="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between shrink-0">
           <div className="flex items-center gap-2">
             <Sparkles className="w-4 h-4 text-indigo-400" />
@@ -182,7 +182,7 @@ export function RoleModal({
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="Например: Строгий научный рецензент"
-              className="w-full px-3 py-2 rounded-lg bg-[#0b0e14] border border-slate-700/80 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+              className="w-full px-3 py-2 rounded-lg bg-ui-canvas border border-slate-700/80 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
             />
           </div>
 
@@ -203,7 +203,7 @@ export function RoleModal({
                     className={`w-8 h-8 rounded-lg border inline-flex items-center justify-center transition cursor-pointer ${
                       active
                         ? 'bg-indigo-500/25 border-indigo-400 text-indigo-200'
-                        : 'bg-[#0b0e14] border-slate-800 text-slate-400 hover:text-slate-100 hover:border-slate-700'
+                        : 'bg-ui-canvas border-slate-800 text-slate-400 hover:text-slate-100 hover:border-slate-700'
                     }`}
                   >
                     <SkillIcon name={opt.id} className="w-4 h-4" />
@@ -222,7 +222,7 @@ export function RoleModal({
               value={description}
               onChange={(e) => setDescription(e.target.value)}
               placeholder="Например: Проверяет тезисы на доказательность, источники и логические скачки"
-              className="w-full px-3 py-2 rounded-lg bg-[#0b0e14] border border-slate-700/80 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+              className="w-full px-3 py-2 rounded-lg bg-ui-canvas border border-slate-700/80 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
             />
           </div>
 
@@ -235,11 +235,11 @@ export function RoleModal({
               value={instructions}
               onChange={(e) => setInstructions(e.target.value)}
               placeholder={'# Как отвечать в этой роли\n\n1. Сразу выделяй сильные и слабые аргументы...\n2. Требуй проверяемые факты и ссылки на заметки...'}
-              className="w-full px-3 py-2 rounded-lg bg-[#0b0e14] border border-slate-700/80 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500 font-mono leading-relaxed resize-y"
+              className="w-full px-3 py-2 rounded-lg bg-ui-canvas border border-slate-700/80 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500 font-mono leading-relaxed resize-y"
             />
           </div>
 
-          <div className="rounded-xl bg-[#0b0e14] border border-slate-800/90 p-3 space-y-2.5">
+          <div className="rounded-xl bg-ui-canvas border border-slate-800/90 p-3 space-y-2.5">
             <div className="text-[11px] font-medium text-slate-300">
               Автоподбор (необязательно)
             </div>
@@ -253,7 +253,7 @@ export function RoleModal({
                 value={foldersRaw}
                 onChange={(e) => setFoldersRaw(e.target.value)}
                 placeholder="Например: economics, research"
-                className="w-full px-2.5 py-1.5 rounded-lg bg-[#121722] border border-slate-700/80 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+                className="w-full px-2.5 py-1.5 rounded-lg bg-ui-elevated border border-slate-700/80 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
               />
               {mergedFolderSuggestions.length > 0 && (
                 <div className="flex flex-wrap gap-1 mt-1.5">
@@ -287,7 +287,7 @@ export function RoleModal({
                 value={keywordsRaw}
                 onChange={(e) => setKeywordsRaw(e.target.value)}
                 placeholder="Например: статья, гипотеза, критика, метрика"
-                className="w-full px-2.5 py-1.5 rounded-lg bg-[#121722] border border-slate-700/80 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+                className="w-full px-2.5 py-1.5 rounded-lg bg-ui-elevated border border-slate-700/80 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
               />
             </div>
           </div>
@@ -298,7 +298,7 @@ export function RoleModal({
                 type="checkbox"
                 checked={pinAfterCreate}
                 onChange={(e) => setPinAfterCreate(e.target.checked)}
-                className="rounded border-slate-700 bg-[#0b0e14] text-indigo-500 focus:ring-indigo-500"
+                className="rounded border-slate-700 bg-ui-canvas text-indigo-500 focus:ring-indigo-500"
               />
               <span>Сразу закрепить роль в чате</span>
             </label>
@@ -311,7 +311,7 @@ export function RoleModal({
           )}
           </div>
 
-          <div className="px-5 py-3 border-t border-slate-800/80 bg-[#121722] shrink-0 flex items-center justify-between gap-2">
+          <div className="px-5 py-3 border-t border-slate-800/80 bg-ui-elevated shrink-0 flex items-center justify-between gap-2">
             <div className="min-w-0">
               {role && (
                 role.is_fallback ? (

@@ -1,5 +1,5 @@
 import type { GraphData, GraphEdge, GraphNode } from '../types';
-import { hashSeed, type GraphSize } from './graphEngine';
+import { hashSeed, readGraphTheme, type GraphSize } from './graphEngine';
 import { getFolderColor } from './wikilinks';
 
 export interface SimNode3D extends GraphNode {
@@ -403,12 +403,13 @@ export function renderGraphFrame3D(
 ): void {
   const { width, height } = opts.size;
   const { camera } = opts;
+  const theme = readGraphTheme();
 
   ctx.save();
   ctx.setTransform(opts.dpr, 0, 0, opts.dpr, 0, 0);
   ctx.clearRect(0, 0, width, height);
 
-  // Subtle dark radial background
+  // Subtle radial background
   const cx = width / 2;
   const cy = height / 2;
   const bgGrad = ctx.createRadialGradient(
@@ -419,19 +420,20 @@ export function renderGraphFrame3D(
     cy,
     Math.max(width, height) * 0.72
   );
-  bgGrad.addColorStop(0, '#0e1322');
-  bgGrad.addColorStop(1, '#070a10');
+  bgGrad.addColorStop(0, theme.center);
+  bgGrad.addColorStop(1, theme.edge);
   ctx.fillStyle = bgGrad;
   ctx.fillRect(0, 0, width, height);
 
   // Subtle 3D parallax starfield
+  const starRgb = theme.isLight ? '100, 116, 139' : '148, 163, 184';
   for (const star of STARFIELD) {
     const p = projectPoint3D(star.x, star.y, star.z, camera, opts.size);
     if (!p.visible || p.sx < -4 || p.sx > width + 4 || p.sy < -4 || p.sy > height + 4) {
       continue;
     }
     const alpha = Math.max(0.05, Math.min(0.24, 0.18 * p.scale));
-    ctx.fillStyle = `rgba(148, 163, 184, ${alpha.toFixed(3)})`;
+    ctx.fillStyle = `rgba(${starRgb}, ${alpha.toFixed(3)})`;
     ctx.beginPath();
     ctx.arc(p.sx, p.sy, Math.max(0.6, star.size * Math.min(1.2, p.scale)), 0, Math.PI * 2);
     ctx.fill();
@@ -441,7 +443,7 @@ export function renderGraphFrame3D(
   const ringSegments = 48;
   const ringRadius = 290;
   ctx.save();
-  ctx.strokeStyle = 'rgba(148, 163, 184, 0.08)';
+  ctx.strokeStyle = theme.grid;
   ctx.lineWidth = 1;
   ctx.beginPath();
   let ringStarted = false;
@@ -519,17 +521,19 @@ export function renderGraphFrame3D(
         const alpha = isRelated
           ? (hoveredNode ? 0.9 : 0.48) * depthFactor
           : 0.1 * depthFactor;
-        ctx.strokeStyle = `rgba(129, 140, 248, ${alpha.toFixed(3)})`;
+        ctx.strokeStyle = `rgba(${theme.accentRgb}, ${alpha.toFixed(3)})`;
         ctx.lineWidth = (isRelated && hoveredNode ? 1.8 : 1.2) * avgScale;
       } else {
         ctx.setLineDash([]);
         const alpha = isRelated
           ? (hoveredNode ? 0.88 : 0.52) * depthFactor
           : 0.1 * depthFactor;
+        const baseLinkRgb = theme.isLight ? '51, 65, 85' : '148, 163, 184';
+        const activeLinkRgb = theme.isLight ? '15, 23, 42' : '226, 232, 240';
         ctx.strokeStyle =
           isRelated && hoveredNode
-            ? `rgba(226, 232, 240, ${alpha.toFixed(3)})`
-            : `rgba(148, 163, 184, ${alpha.toFixed(3)})`;
+            ? `rgba(${activeLinkRgb}, ${alpha.toFixed(3)})`
+            : `rgba(${baseLinkRgb}, ${alpha.toFixed(3)})`;
         ctx.lineWidth = (isRelated && hoveredNode ? 2.0 : 1.4) * avgScale;
       }
 
@@ -588,9 +592,9 @@ export function renderGraphFrame3D(
       if (isScoped) {
         ctx.beginPath();
         ctx.arc(sx, sy, screenR + 4.2 * scale, 0, Math.PI * 2);
-        ctx.strokeStyle = 'rgba(99, 102, 241, 0.95)';
+        ctx.strokeStyle = `rgba(${theme.accentRgb}, 0.95)`;
         ctx.lineWidth = Math.max(1.2, 2 * scale);
-        ctx.shadowColor = 'rgba(99, 102, 241, 0.65)';
+        ctx.shadowColor = `rgba(${theme.accentRgb}, 0.65)`;
         ctx.shadowBlur = 10 * scale;
         ctx.stroke();
         ctx.shadowBlur = 0;
@@ -599,7 +603,7 @@ export function renderGraphFrame3D(
       if (isActive || isHovered) {
         ctx.beginPath();
         ctx.arc(sx, sy, screenR + 2.8 * scale, 0, Math.PI * 2);
-        ctx.strokeStyle = '#f8fafc';
+        ctx.strokeStyle = theme.labelActive;
         ctx.lineWidth = Math.max(1.4, 2.2 * scale);
         ctx.shadowColor = node.color;
         ctx.shadowBlur = 16 * scale;
@@ -619,7 +623,7 @@ export function renderGraphFrame3D(
       );
       sphereGrad.addColorStop(0, mixHex(node.color, '#ffffff', 0.55));
       sphereGrad.addColorStop(0.55, node.color);
-      sphereGrad.addColorStop(1, mixHex(node.color, '#060911', 0.68));
+      sphereGrad.addColorStop(1, mixHex(node.color, theme.isLight ? '#1e293b' : '#060911', theme.isLight ? 0.35 : 0.68));
 
       ctx.beginPath();
       ctx.arc(sx, sy, rSafe, 0, Math.PI * 2);
@@ -632,22 +636,22 @@ export function renderGraphFrame3D(
       ctx.shadowBlur = 0;
 
       ctx.lineWidth = Math.max(0.8, 1.1 * scale);
-      ctx.strokeStyle = 'rgba(6, 9, 17, 0.85)';
+      ctx.strokeStyle = theme.nodeStroke;
       ctx.stroke();
 
       // Label
       if (screenR >= 5.5 || isActive || isHovered || isScoped || isCited) {
         const fontSize = Math.max(9, Math.min(13.5, 11.2 * scale));
-        ctx.font = `${isActive || isHovered ? '600' : '500'} ${fontSize}px Inter, system-ui, sans-serif`;
+        ctx.font = `${isActive || isHovered ? '600' : '500'} ${fontSize}px ${theme.fontSans}`;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'top';
         const shortLabel =
           node.label.length > 26 ? `${node.label.slice(0, 24)}…` : node.label;
         const ty = sy + rSafe + Math.max(3, 4.5 * scale);
         ctx.lineWidth = Math.max(2, 3 * scale);
-        ctx.strokeStyle = 'rgba(7, 10, 16, 0.92)';
+        ctx.strokeStyle = theme.halo;
         ctx.strokeText(shortLabel, sx, ty);
-        ctx.fillStyle = isActive || isHovered ? '#f8fafc' : '#cbd5e1';
+        ctx.fillStyle = isActive || isHovered ? theme.labelActive : theme.label;
         ctx.fillText(shortLabel, sx, ty);
       }
 

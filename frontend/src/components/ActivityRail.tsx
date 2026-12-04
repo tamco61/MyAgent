@@ -7,18 +7,21 @@ import {
   Network,
   PanelLeft,
   RefreshCw,
+  Settings,
 } from 'lucide-react';
 
 interface ActivityRailProps {
   sidebarOpen: boolean;
   chatOpen: boolean;
   graphOpen: boolean;
+  settingsOpen?: boolean;
   syncing: boolean;
   onToggleSidebar: () => void;
   onToggleChat: () => void;
   onToggleGraph: () => void;
   onOpenNewNote: () => void;
   onOpenImport: () => void;
+  onOpenSettings: () => void;
   onSyncVault: () => Promise<void>;
 }
 
@@ -59,7 +62,7 @@ function RailButton({
       {children}
       <span
         role="tooltip"
-        className="pointer-events-none opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity duration-150 absolute left-full ml-2.5 px-2 py-1 rounded-md bg-[#161c2a] border border-slate-700/80 text-[11px] font-medium text-slate-100 whitespace-nowrap shadow-xl z-50"
+        className="pointer-events-none opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity duration-150 absolute left-full ml-2.5 px-2 py-1 rounded-md bg-ui-tooltip border border-slate-700/80 text-[11px] font-medium text-slate-100 whitespace-nowrap shadow-xl z-50"
       >
         {label}
       </span>
@@ -71,18 +74,20 @@ export function ActivityRail({
   sidebarOpen,
   chatOpen,
   graphOpen,
+  settingsOpen = false,
   syncing,
   onToggleSidebar,
   onToggleChat,
   onToggleGraph,
   onOpenNewNote,
   onOpenImport,
+  onOpenSettings,
   onSyncVault,
 }: ActivityRailProps) {
   return (
     <nav
       aria-label="Панель инструментов"
-      className="hidden lg:flex w-12 shrink-0 h-full flex-col items-center justify-between border-r border-slate-800/90 bg-[#0a0d13] select-none z-30"
+      className="hidden lg:flex w-12 shrink-0 h-full flex-col items-center justify-between border-r border-slate-800/90 bg-ui-rail select-none z-30"
     >
       {/* Top Brand Cell (aligned with h-11 headers across panes) */}
       <div className="h-11 w-full shrink-0 border-b border-slate-800/80 flex items-center justify-center relative group">
@@ -91,7 +96,7 @@ export function ActivityRail({
         </div>
         <span
           role="tooltip"
-          className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity duration-150 absolute left-full ml-2.5 px-2 py-1 rounded-md bg-[#161c2a] border border-slate-700/80 text-[11px] font-semibold text-slate-100 whitespace-nowrap shadow-xl z-50"
+          className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity duration-150 absolute left-full ml-2.5 px-2 py-1 rounded-md bg-ui-tooltip border border-slate-700/80 text-[11px] font-semibold text-slate-100 whitespace-nowrap shadow-xl z-50"
         >
           Synapse Vault
         </span>
@@ -162,6 +167,20 @@ export function ActivityRail({
 
       {/* Bottom Utility Stack */}
       <div className="shrink-0 flex flex-col items-center gap-1.5 py-2.5 w-full border-t border-slate-800/60">
+        <RailButton
+          label="Настройки"
+          active={settingsOpen}
+          pressed={settingsOpen}
+          onClick={onOpenSettings}
+          className={
+            settingsOpen
+              ? 'bg-indigo-600/25 border-indigo-400/50 text-indigo-200 hover:bg-indigo-600/35'
+              : 'bg-transparent border-transparent text-slate-400 hover:text-indigo-200 hover:bg-indigo-500/15 hover:border-indigo-400/25'
+          }
+        >
+          <Settings className="w-4 h-4" />
+        </RailButton>
+
         <RailButton
           label="Синхронизировать с диском"
           disabled={syncing}

@@ -110,6 +110,7 @@ class Settings:
         ).strip()
     )
     override: RuntimeProviderOverride = field(default_factory=RuntimeProviderOverride)
+    provider_overrides: dict[str, RuntimeProviderOverride] = field(default_factory=dict)
 
     @property
     def db_path(self) -> Path:
@@ -123,14 +124,52 @@ class Settings:
             return raw  # type: ignore[return-value]
         return "gemini"
 
-    def resolve_provider(self) -> dict[str, Any]:
+    def _effective_override(self, provider: ProviderName) -> RuntimeProviderOverride | None:
+        if self.override.provider == provider or (
+            self.override.provider is None and provider == self.active_provider
+        ):
+            return self.override
+        return self.provider_overrides.get(provider)
+
+    def apply_provider_update(
+        self,
+        provider: ProviderName,
+        model: str | None = None,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        folder_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Update and activate provider configuration while preserving per-provider session overrides."""
+        current_prov = self.override.provider
+        if current_prov is not None and current_prov not in self.provider_overrides:
+            self.provider_overrides[current_prov] = self.override
+
+        target = self.provider_overrides.get(provider)
+        if target is None:
+            target = RuntimeProviderOverride(provider=provider)
+        target.provider = provider
+        if model is not None:
+            target.model = model.strip() or None
+        if api_key is not None:
+            target.api_key = api_key.strip() or None
+        if base_url is not None:
+            target.base_url = base_url.strip() or None
+        if folder_id is not None:
+            target.folder_id = folder_id.strip() or None
+
+        self.provider_overrides[provider] = target
+        self.override = target
+        return self.public_provider_status()
+
+    def resolve_provider(self, provider_name: ProviderName | None = None) -> dict[str, Any]:
         """Return resolved endpoint, model, credentials, and readiness status."""
-        provider = self.active_provider
+        provider = provider_name or self.active_provider
+        ov = self._effective_override(provider)
 
         if provider == "gemini":
-            api_key = self.override.api_key or os.getenv("GEMINI_API_KEY", "").strip()
-            base_url = self.override.base_url or "https://generativelanguage.googleapis.com/v1beta/openai/"
-            model = self.override.model or os.getenv("GEMINI_MODEL", DEFAULT_MODELS["gemini"]).strip()
+            api_key = (ov.api_key if ov else None) or os.getenv("GEMINI_API_KEY", "").strip()
+            base_url = (ov.base_url if ov else None) or "https://generativelanguage.googleapis.com/v1beta/openai/"
+            model = (ov.model if ov else None) or os.getenv("GEMINI_MODEL", DEFAULT_MODELS["gemini"]).strip()
             return {
                 "provider": "gemini",
                 "label": PROVIDER_LABELS["gemini"],
@@ -143,10 +182,10 @@ class Settings:
             }
 
         if provider == "yandex":
-            api_key = self.override.api_key or os.getenv("YANDEX_API_KEY", "").strip()
-            folder_id = self.override.folder_id or os.getenv("YANDEX_FOLDER_ID", "").strip()
-            base_url = self.override.base_url or "https://ai.api.cloud.yandex.net/v1"
-            raw_model = self.override.model or os.getenv("YANDEX_MODEL", DEFAULT_MODELS["yandex"]).strip()
+            api_key = (ov.api_key if ov else None) or os.getenv("YANDEX_API_KEY", "").strip()
+            folder_id = (ov.folder_id if ov else None) or os.getenv("YANDEX_FOLDER_ID", "").strip()
+            base_url = (ov.base_url if ov else None) or "https://ai.api.cloud.yandex.net/v1"
+            raw_model = (ov.model if ov else None) or os.getenv("YANDEX_MODEL", DEFAULT_MODELS["yandex"]).strip()
             raw_model = raw_model or DEFAULT_MODELS["yandex"]
             if folder_id and not raw_model.startswith(("gpt://", "ds://")):
                 model = f"gpt://{folder_id}/{raw_model}"
@@ -167,18 +206,18 @@ class Settings:
 
         if provider == "cloudru":
             api_key = (
-                self.override.api_key
+                (ov.api_key if ov else None)
                 or os.getenv("CLOUDRU_API_KEY", "").strip()
                 or os.getenv("CLOUD_RU_API_KEY", "").strip()
             )
             base_url = (
-                self.override.base_url
+                (ov.base_url if ov else None)
                 or os.getenv("CLOUDRU_BASE_URL", "").strip()
                 or os.getenv("CLOUD_RU_BASE_URL", "").strip()
                 or "https://foundation-models.api.cloud.ru/v1"
             )
             model = (
-                self.override.model
+                (ov.model if ov else None)
                 or os.getenv("CLOUDRU_MODEL", "").strip()
                 or os.getenv("CLOUD_RU_MODEL", "").strip()
                 or DEFAULT_MODELS["cloudru"]
@@ -195,13 +234,13 @@ class Settings:
             }
 
         if provider == "ollama":
-            base_url = self.override.base_url or os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1").strip()
-            model = self.override.model or os.getenv("OLLAMA_MODEL", DEFAULT_MODELS["ollama"]).strip()
+            base_url = (ov.base_url if ov else None) or os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1").strip()
+            model = (ov.model if ov else None) or os.getenv("OLLAMA_MODEL", DEFAULT_MODELS["ollama"]).strip()
             return {
                 "provider": "ollama",
                 "label": PROVIDER_LABELS["ollama"],
                 "base_url": base_url,
-                "api_key": self.override.api_key or "ollama",
+                "api_key": (ov.api_key if ov else None) or "ollama",
                 "model": model or DEFAULT_MODELS["ollama"],
                 "project": None,
                 "configured": True,
@@ -209,9 +248,9 @@ class Settings:
             }
 
         # custom OpenAI-compatible
-        api_key = self.override.api_key or os.getenv("LLM_API_KEY", "").strip()
-        base_url = self.override.base_url or os.getenv("LLM_BASE_URL", "").strip()
-        model = self.override.model or os.getenv("LLM_MODEL", DEFAULT_MODELS["custom"]).strip()
+        api_key = (ov.api_key if ov else None) or os.getenv("LLM_API_KEY", "").strip()
+        base_url = (ov.base_url if ov else None) or os.getenv("LLM_BASE_URL", "").strip()
+        model = (ov.model if ov else None) or os.getenv("LLM_MODEL", DEFAULT_MODELS["custom"]).strip()
         return {
             "provider": "custom",
             "label": PROVIDER_LABELS["custom"],
@@ -225,11 +264,28 @@ class Settings:
 
     def public_provider_status(self) -> dict[str, Any]:
         """Return safe provider metadata without leaking raw API keys."""
+        def _mask_key(key: str, provider_id: str) -> str:
+            if not key or provider_id == "ollama":
+                return ""
+            return f"{key[:4]}...{key[-3:]}" if len(key) > 8 else "****"
+
         resolved = self.resolve_provider()
-        key = resolved.get("api_key") or ""
-        masked = ""
-        if key and resolved["provider"] != "ollama":
-            masked = f"{key[:4]}...{key[-3:]}" if len(key) > 8 else "****"
+        presets: list[dict[str, Any]] = []
+        for k in ("gemini", "yandex", "cloudru", "ollama", "custom"):
+            p_res = self.resolve_provider(k)  # type: ignore[arg-type]
+            presets.append(
+                {
+                    "id": k,
+                    "label": PROVIDER_LABELS[k],
+                    "default_model": DEFAULT_MODELS[k],
+                    "configured": p_res["configured"],
+                    "masked_key": _mask_key(p_res.get("api_key") or "", k),
+                    "base_url": p_res["base_url"],
+                    "project": p_res.get("project"),
+                    "missing_hint": p_res["missing_hint"],
+                }
+            )
+
         return {
             "provider": resolved["provider"],
             "label": resolved["label"],
@@ -237,12 +293,9 @@ class Settings:
             "base_url": resolved["base_url"],
             "project": resolved.get("project"),
             "configured": resolved["configured"],
-            "masked_key": masked,
+            "masked_key": _mask_key(resolved.get("api_key") or "", resolved["provider"]),
             "missing_hint": resolved["missing_hint"],
-            "presets": [
-                {"id": k, "label": PROVIDER_LABELS[k], "default_model": DEFAULT_MODELS[k]}
-                for k in ("gemini", "yandex", "cloudru", "ollama", "custom")
-            ],
+            "presets": presets,
         }
 
     def create_openai_client(self) -> tuple[AsyncOpenAI, str]:

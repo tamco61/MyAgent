@@ -101,7 +101,7 @@ export function ChatHistoryView({
   return (
     <div className="flex-1 flex flex-col min-h-0">
       {/* History Search & Filter */}
-      <div className="p-3 border-b border-slate-800/70 bg-[#0b0f17]">
+      <div className="p-3 border-b border-slate-800/70 bg-ui-panel">
         <div className={expanded ? 'max-w-3xl mx-auto w-full space-y-2' : 'w-full space-y-2'}>
           <div className="relative">
             <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -110,7 +110,7 @@ export function ChatHistoryView({
               value={historyQuery}
               onChange={(e) => onHistoryQueryChange(e.target.value)}
               placeholder="Поиск по диалогам..."
-              className="w-full pl-8 pr-7 py-1.5 rounded-lg bg-[#090c12] border border-slate-800 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500/70 transition"
+              className="w-full pl-8 pr-7 py-1.5 rounded-lg bg-ui-input border border-slate-800 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500/70 transition"
             />
             {historyQuery && (
               <button
@@ -209,7 +209,7 @@ export function ChatHistoryView({
                                 onKeyDown={(e) => {
                                   if (e.key === 'Escape') onCancelRename();
                                 }}
-                                className="flex-1 min-w-0 px-2 py-1 rounded bg-[#090c12] border border-indigo-500/60 text-xs text-slate-100 focus:outline-none"
+                                className="flex-1 min-w-0 px-2 py-1 rounded bg-ui-input border border-indigo-500/60 text-xs text-slate-100 focus:outline-none"
                               />
                               <button
                                 type="submit"

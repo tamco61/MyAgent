@@ -156,6 +156,21 @@ class VaultManager:
     def __init__(self, vault_dir: Path) -> None:
         self.vault_dir = vault_dir.resolve()
         self.vault_dir.mkdir(parents=True, exist_ok=True)
+        self._link_cache_sig: tuple[tuple[str, int, int], ...] | None = None
+        self._link_index_cache: dict[str, str] = {}
+        self._titles_cache: dict[str, str] = {}
+        self._backlinks_cache: dict[str, list[dict[str, str]]] = {}
+
+    def vault_stat_signature(self) -> tuple[tuple[str, int, int], ...]:
+        """Return lightweight (rel_path, mtime_ns, size) signature over note files without reading file bodies."""
+        sig: list[tuple[str, int, int]] = []
+        for p in self._iter_note_files():
+            st = p.stat()
+            sig.append((self.rel_str(p), st.st_mtime_ns, st.st_size))
+        return tuple(sig)
+
+    def _invalidate_link_cache(self) -> None:
+        self._link_cache_sig = None
 
     def resolve_path(self, rel_path: str, require_extension: bool = True) -> Path:
         """Safely resolve a relative path inside vault_dir, blocking traversal."""
@@ -217,9 +232,57 @@ class VaultManager:
                 mapping[stem.replace("_", " ")] = rel
         return mapping
 
+    def _ensure_link_cache(
+        self,
+    ) -> tuple[dict[str, str], dict[str, str], dict[str, list[dict[str, str]]]]:
+        """Rebuild in-memory link index, note titles, and reverse backlinks only when vault files change."""
+        sig = self.vault_stat_signature()
+        if sig == self._link_cache_sig:
+            return self._link_index_cache, self._titles_cache, self._backlinks_cache
+
+        files = self._iter_note_files()
+        link_index: dict[str, str] = {}
+        for p in files:
+            rel = self.rel_str(p)
+            rel_no_ext = rel[:-len(p.suffix)] if p.suffix else rel
+            link_index[rel.lower()] = rel
+            link_index[rel_no_ext.lower()] = rel
+            stem = p.stem.lower()
+            if stem not in link_index:
+                link_index[stem] = rel
+            if stem.replace("_", " ") not in link_index:
+                link_index[stem.replace("_", " ")] = rel
+
+        titles_by_path: dict[str, str] = {}
+        outgoing_by_path: list[tuple[str, str, list[str]]] = []
+        for p in files:
+            other_rel = self.rel_str(p)
+            other_raw = p.read_text(encoding="utf-8", errors="replace")
+            other_fm, other_body = parse_frontmatter(other_raw)
+            other_title = extract_title(other_rel, other_fm, other_body)
+            titles_by_path[other_rel] = other_title
+            outgoing_by_path.append((other_rel, other_title, extract_wikilinks(other_body)))
+
+        backlinks_by_target: dict[str, list[dict[str, str]]] = {}
+        for src_rel, src_title, raw_links in outgoing_by_path:
+            seen_targets: set[str] = set()
+            for lnk in raw_links:
+                resolved = self.resolve_wikilink(lnk, link_index)
+                if resolved and resolved != src_rel and resolved not in seen_targets:
+                    seen_targets.add(resolved)
+                    backlinks_by_target.setdefault(resolved, []).append(
+                        {"path": src_rel, "title": src_title}
+                    )
+
+        self._link_cache_sig = sig
+        self._link_index_cache = link_index
+        self._titles_cache = titles_by_path
+        self._backlinks_cache = backlinks_by_target
+        return link_index, titles_by_path, backlinks_by_target
+
     def resolve_wikilink(self, target: str, link_index: dict[str, str] | None = None) -> str | None:
         """Resolve a [[wikilink]] string to an existing note path if one matches."""
-        idx = link_index if link_index is not None else self._build_link_index()
+        idx = link_index if link_index is not None else self._ensure_link_cache()[0]
         key = target.strip().lower().replace("\\", "/")
         if key in idx:
             return idx[key]
@@ -377,24 +440,9 @@ class VaultManager:
         title = extract_title(canonical_rel, fm, body)
         tags = extract_tags(fm, body)
 
-        link_index = self._build_link_index()
+        link_index, title_by_path, backlinks_by_target = self._ensure_link_cache()
         raw_links = extract_wikilinks(body)
-
-        title_by_path: dict[str, str] = {canonical_rel: title}
-        backlinks: list[dict[str, str]] = []
-        for p in self._iter_note_files():
-            other_rel = self.rel_str(p)
-            if other_rel == canonical_rel:
-                continue
-            other_raw = p.read_text(encoding="utf-8", errors="replace")
-            other_fm, other_body = parse_frontmatter(other_raw)
-            other_title = extract_title(other_rel, other_fm, other_body)
-            title_by_path[other_rel] = other_title
-            for lnk in extract_wikilinks(other_body):
-                resolved = self.resolve_wikilink(lnk, link_index)
-                if resolved == canonical_rel:
-                    backlinks.append({"path": other_rel, "title": other_title})
-                    break
+        backlinks = [dict(item) for item in backlinks_by_target.get(canonical_rel, [])]
 
         outgoing_links: list[dict[str, Any]] = []
         seen_resolved: set[str] = set()
@@ -446,6 +494,7 @@ class VaultManager:
         target = self.resolve_path(rel_path)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
+        self._invalidate_link_cache()
         return self.read_note(self.rel_str(target))
 
     def append_to_note(
@@ -474,7 +523,7 @@ class VaultManager:
                 title = h1_first.group(1).strip()
             fm: dict[str, Any] = {
                 "title": title,
-                "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+                "created_at": datetime.now().astimezone().strftime("%Y-%m-%d"),
             }
             if tags:
                 fm["tags"] = tags
@@ -485,6 +534,7 @@ class VaultManager:
             updated = dump_frontmatter(fm, body_out)
 
         target.write_text(updated, encoding="utf-8")
+        self._invalidate_link_cache()
         return self.read_note(self.rel_str(target))
 
     def update_note_tags(
@@ -524,6 +574,7 @@ class VaultManager:
 
         updated = dump_frontmatter(fm, body)
         target.write_text(updated, encoding="utf-8")
+        self._invalidate_link_cache()
         return self.read_note(self.rel_str(target))
 
     def trash_note(self, rel_path: str) -> dict[str, Any]:
@@ -546,6 +597,7 @@ class VaultManager:
             candidate = trash_dir / f"{timestamp}__{stem}_{suffix}{ext}"
             suffix += 1
         target.rename(candidate)
+        self._invalidate_link_cache()
         return {
             "original_path": canonical_rel,
             "trash_path": self.rel_str(candidate),
@@ -604,6 +656,7 @@ class VaultManager:
             raise ValueError(f"Destination note already exists: {self.rel_str(dest)}")
         dest.parent.mkdir(parents=True, exist_ok=True)
         candidate.rename(dest)
+        self._invalidate_link_cache()
         return self.read_note(self.rel_str(dest))
 
     def delete_note(self, rel_path: str) -> bool:
@@ -668,6 +721,7 @@ class VaultManager:
             candidate = trash_dir / f"{timestamp}__notebook__{encoded_name}_{suffix}"
             suffix += 1
         target.rename(candidate)
+        self._invalidate_link_cache()
         return {
             "original_path": canonical_rel,
             "trash_path": self.rel_str(candidate),
@@ -707,6 +761,7 @@ class VaultManager:
             raise ValueError(f"Destination notebook already exists: {self.rel_str(dest)}")
         dest.parent.mkdir(parents=True, exist_ok=True)
         candidate.rename(dest)
+        self._invalidate_link_cache()
         restored_notes = [
             p
             for p in dest.rglob("*")
@@ -745,6 +800,7 @@ class VaultManager:
             folder_label = folder.relative_to(self.vault_dir).as_posix()
             header = f"# Notebook Context: {folder_label or 'Vault Root'}\n\n## Agent Rules\n{line}\n"
             ctx_file.write_text(header, encoding="utf-8")
+        self._invalidate_link_cache()
         return self.read_note(rel_ctx)
 
     def import_chat(

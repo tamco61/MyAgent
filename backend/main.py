@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from backend.agent_runner import VaultMCPManager, stream_agent_turn
+from backend.agent_runner import VaultMCPManager, compact_session_history, stream_agent_turn
 from backend.config import ProviderName, RuntimeProviderOverride, Settings, get_settings
 from backend.rag import LocalEmbedder, RagEngine
 from backend.skills import SkillRegistry
@@ -158,37 +158,30 @@ def create_app(custom_settings: Settings | None = None, start_mcp: bool = True) 
 
     @app.post("/api/provider")
     def update_provider(req: ProviderUpdateRequest) -> dict[str, Any]:
-        switched = req.provider != svc.settings.active_provider
-        svc.settings.override.provider = req.provider
-        if switched:
-            svc.settings.override.api_key = None
-            svc.settings.override.base_url = None
-            svc.settings.override.folder_id = None
-        svc.settings.override.model = req.model.strip() if req.model and req.model.strip() else None
-        if req.api_key is not None:
-            svc.settings.override.api_key = req.api_key.strip() or None
-        if req.base_url is not None:
-            svc.settings.override.base_url = req.base_url.strip() or None
-        if req.folder_id is not None:
-            svc.settings.override.folder_id = req.folder_id.strip() or None
-        return svc.settings.public_provider_status()
+        return svc.settings.apply_provider_update(
+            provider=req.provider,
+            model=req.model,
+            api_key=req.api_key,
+            base_url=req.base_url,
+            folder_id=req.folder_id,
+        )
 
     @app.post("/api/provider/models")
     async def list_provider_models(req: ProviderUpdateRequest) -> dict[str, Any]:
         """Query OpenAI-compatible /models endpoint for the requested preset without mutating active settings."""
         clean_base_url = req.base_url.strip() if req.base_url and req.base_url.strip() else None
         has_explicit_key = bool(req.api_key and req.api_key.strip())
+        saved_ov = svc.settings._effective_override(req.provider)
+        target_resolved = svc.settings.resolve_provider(req.provider)
         if clean_base_url and req.provider != "ollama" and not has_explicit_key:
-            active_resolved = svc.settings.resolve_provider()
-            same_active_url = (
-                req.provider == svc.settings.active_provider
-                and clean_base_url.rstrip("/") == (active_resolved.get("base_url") or "").rstrip("/")
+            same_target_url = (
+                clean_base_url.rstrip("/") == (target_resolved.get("base_url") or "").rstrip("/")
             )
             is_cloudru_default = (
                 req.provider == "cloudru"
                 and clean_base_url.rstrip("/") == "https://foundation-models.api.cloud.ru/v1"
             )
-            if not same_active_url and not is_cloudru_default:
+            if not same_target_url and not is_cloudru_default:
                 raise HTTPException(
                     status_code=400,
                     detail="Для нестандартного base_url укажите свой API key.",
@@ -196,14 +189,22 @@ def create_app(custom_settings: Settings | None = None, start_mcp: bool = True) 
 
         probe_override = RuntimeProviderOverride(
             provider=req.provider,
-            model=req.model.strip() if req.model and req.model.strip() else None,
+            model=(
+                req.model.strip()
+                if req.model and req.model.strip()
+                else (saved_ov.model if saved_ov else None)
+            ),
             api_key=(
                 req.api_key.strip()
                 if has_explicit_key and req.api_key
-                else (svc.settings.override.api_key if req.provider == svc.settings.active_provider else None)
+                else (saved_ov.api_key if saved_ov else None)
             ),
-            base_url=clean_base_url,
-            folder_id=req.folder_id.strip() if req.folder_id and req.folder_id.strip() else None,
+            base_url=clean_base_url or (saved_ov.base_url if saved_ov else None),
+            folder_id=(
+                req.folder_id.strip()
+                if req.folder_id and req.folder_id.strip()
+                else (saved_ov.folder_id if saved_ov else None)
+            ),
         )
         probe_settings = Settings(
             root_dir=svc.settings.root_dir,
@@ -460,7 +461,29 @@ def create_app(custom_settings: Settings | None = None, start_mcp: bool = True) 
 
     @app.get("/api/sessions/{session_id}")
     def get_session(session_id: str) -> dict[str, Any]:
-        return {"session_id": session_id, "messages": svc.rag.get_session_messages(session_id)}
+        sess = svc.rag.get_session(session_id)
+        return {
+            "session_id": session_id,
+            "summary": (sess.get("summary") or "") if sess else "",
+            "summary_until_msg_id": int(sess.get("summary_until_msg_id") or 0) if sess else 0,
+            "messages": svc.rag.get_session_messages(session_id),
+        }
+
+    @app.post("/api/sessions/{session_id}/compact")
+    async def compact_session(session_id: str) -> dict[str, Any]:
+        try:
+            return await compact_session_history(
+                settings=svc.settings,
+                rag=svc.rag,
+                session_id=session_id,
+                force=True,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @app.delete("/api/sessions/{session_id}")
     def delete_session(session_id: str) -> dict[str, Any]:

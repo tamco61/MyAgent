@@ -1,69 +1,58 @@
 import { useEffect, useRef, useState } from 'react';
-import { Check, ChevronDown, ChevronUp, Cpu, Eye, EyeOff, Loader2, X } from 'lucide-react';
-import { listProviderModels } from '../api';
-import type { ProviderName, ProviderStatus, ProviderUpdatePayload } from '../types';
+import {
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Cpu,
+  Loader2,
+  Settings,
+  X,
+} from 'lucide-react';
+import {
+  buildProviderModelList,
+  stripYandexPrefix,
+  type ModelLibrary,
+} from '../hooks/useModelLibrary';
+import type {
+  ProviderName,
+  ProviderPreset,
+  ProviderStatus,
+  ProviderUpdatePayload,
+} from '../types';
 
 interface ProviderSelectorProps {
   provider: ProviderStatus | null;
+  savedModels: ModelLibrary;
   onUpdateProvider: (payload: ProviderUpdatePayload) => Promise<void>;
+  onOpenModelSettings: (providerId?: ProviderName) => void;
 }
 
-const DEFAULT_BASE_URLS: Record<ProviderName, string> = {
-  gemini: 'https://generativelanguage.googleapis.com/v1beta/openai/',
-  yandex: 'https://ai.api.cloud.yandex.net/v1',
-  cloudru: 'https://foundation-models.api.cloud.ru/v1',
-  ollama: 'http://localhost:11434/v1',
-  custom: '',
-};
+const FALLBACK_PRESETS: ProviderPreset[] = [
+  { id: 'gemini', label: 'Google Gemini', default_model: 'gemini-2.5-flash' },
+  { id: 'yandex', label: 'Yandex AI Studio', default_model: 'yandexgpt-5.1' },
+  {
+    id: 'cloudru',
+    label: 'Cloud.ru (GigaChat)',
+    default_model: 'GigaChat/GigaChat-4-708B-A41',
+  },
+  { id: 'ollama', label: 'Ollama (Local)', default_model: 'qwen2.5:14b' },
+  { id: 'custom', label: 'Custom OpenAI-Compatible', default_model: 'gpt-4o-mini' },
+];
 
-export function ProviderSelector({ provider, onUpdateProvider }: ProviderSelectorProps) {
+export function ProviderSelector({
+  provider,
+  savedModels,
+  onUpdateProvider,
+  onOpenModelSettings,
+}: ProviderSelectorProps) {
   const [popoverOpen, setPopoverOpen] = useState(false);
-  const [draftProvider, setDraftProvider] = useState<ProviderName>('gemini');
-  const [draftModel, setDraftModel] = useState('');
-  const [draftBaseUrl, setDraftBaseUrl] = useState('');
-  const [draftFolderId, setDraftFolderId] = useState('');
-  const [draftApiKey, setDraftApiKey] = useState('');
-  const [showKey, setShowKey] = useState(false);
-  const [clearSessionKey, setClearSessionKey] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [saveError, setSaveError] = useState<string | null>(null);
-  const [loadingModels, setLoadingModels] = useState(false);
-  const fetchModelsReqRef = useRef(0);
-  const [availableModels, setAvailableModels] = useState<string[]>([]);
+  const [switchingKey, setSwitchingKey] = useState<string | null>(null);
+  const [switchError, setSwitchError] = useState<string | null>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
-
-  const syncDraftFromStatus = (status: ProviderStatus | null) => {
-    if (!status) return;
-    setDraftProvider(status.provider);
-    if (
-      status.provider === 'yandex' &&
-      status.project &&
-      status.model.startsWith(`gpt://${status.project}/`)
-    ) {
-      setDraftModel(status.model.slice(`gpt://${status.project}/`.length));
-    } else {
-      setDraftModel(status.model);
-    }
-    setDraftBaseUrl(
-      status.provider === 'custom' || status.provider === 'ollama' || status.provider === 'cloudru'
-        ? status.base_url
-        : ''
-    );
-    setDraftFolderId(status.project ?? '');
-    setDraftApiKey('');
-    setClearSessionKey(false);
-    setSaveError(null);
-    setAvailableModels([]);
-  };
-
-  useEffect(() => {
-    if (popoverOpen) {
-      syncDraftFromStatus(provider);
-    }
-  }, [popoverOpen, provider]);
 
   useEffect(() => {
     if (!popoverOpen) return;
+    setSwitchError(null);
     const onDown = (e: MouseEvent) => {
       if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
         setPopoverOpen(false);
@@ -80,115 +69,51 @@ export function ProviderSelector({ provider, onUpdateProvider }: ProviderSelecto
     };
   }, [popoverOpen]);
 
-  const handleSelectPreset = (id: ProviderName) => {
-    setDraftProvider(id);
-    const preset = provider?.presets.find((p) => p.id === id);
-    if (provider && id === provider.provider) {
-      syncDraftFromStatus(provider);
-      return;
-    }
-    setDraftModel(preset?.default_model ?? '');
-    setDraftBaseUrl(id === 'ollama' || id === 'cloudru' ? DEFAULT_BASE_URLS[id] : '');
-    setDraftFolderId(id === 'yandex' ? (provider?.project ?? '') : '');
-    setDraftApiKey('');
-    setClearSessionKey(false);
-    setSaveError(null);
-    setAvailableModels([]);
-  };
-
-  const handleFetchModels = async () => {
-    const reqId = ++fetchModelsReqRef.current;
-    const requestedProvider = draftProvider;
-    setLoadingModels(true);
-    setSaveError(null);
-    try {
-      const res = await listProviderModels({
-        provider: requestedProvider,
-        model: draftModel.trim() || null,
-        api_key: draftApiKey.trim() || null,
-        base_url: draftBaseUrl.trim() || null,
-        folder_id: draftFolderId.trim() || null,
-      });
-      if (fetchModelsReqRef.current !== reqId) return;
-      setAvailableModels(res.models);
-      if (res.models.length === 0) {
-        setSaveError('Список моделей пуст или эндпоинт не возвращает модели.');
-      }
-    } catch (err) {
-      if (fetchModelsReqRef.current !== reqId) return;
-      setSaveError(err instanceof Error ? err.message : 'Не удалось загрузить модели');
-    } finally {
-      if (fetchModelsReqRef.current === reqId) {
-        setLoadingModels(false);
-      }
-    }
-  };
-
-  const handleSubmitProvider = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSaving(true);
-    setSaveError(null);
-    try {
-      const switched = provider ? draftProvider !== provider.provider : true;
-      const payload: ProviderUpdatePayload = {
-        provider: draftProvider,
-        model: draftModel.trim() || null,
-      };
-
-      if (switched) {
-        payload.api_key = draftApiKey.trim();
-        payload.base_url = draftBaseUrl.trim();
-        payload.folder_id = draftFolderId.trim();
-      } else {
-        if (clearSessionKey) {
-          payload.api_key = '';
-        } else if (draftApiKey.trim()) {
-          payload.api_key = draftApiKey.trim();
-        }
-        if (
-          draftProvider === 'custom' ||
-          draftProvider === 'ollama' ||
-          draftProvider === 'cloudru' ||
-          draftBaseUrl.trim()
-        ) {
-          payload.base_url = draftBaseUrl.trim();
-        }
-        if (draftProvider === 'yandex') {
-          payload.folder_id = draftFolderId.trim();
-        }
-      }
-
-      await onUpdateProvider(payload);
-      setPopoverOpen(false);
-    } catch (err) {
-      setSaveError(err instanceof Error ? err.message : 'Не удалось обновить провайдер');
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const presets = provider?.presets ?? [
-    { id: 'gemini' as ProviderName, label: 'Google Gemini', default_model: 'gemini-2.5-flash' },
-    { id: 'yandex' as ProviderName, label: 'Yandex AI Studio', default_model: 'yandexgpt-5.1' },
-    {
-      id: 'cloudru' as ProviderName,
-      label: 'Cloud.ru (GigaChat)',
-      default_model: 'GigaChat/GigaChat-4-708B-A41',
-    },
-    { id: 'ollama' as ProviderName, label: 'Ollama (Local)', default_model: 'qwen2.5:14b' },
-    { id: 'custom' as ProviderName, label: 'Custom OpenAI-Compatible', default_model: 'gpt-4o-mini' },
-  ];
-
-  const shortModel = provider?.model
-    ? provider.model.replace(/^gpt:\/\/[^/]+\//, '')
-    : 'loading...';
+  const presets = provider?.presets ?? FALLBACK_PRESETS;
+  const shortModel = provider?.model ? stripYandexPrefix(provider.model) : 'loading...';
 
   const triggerTitle = [
-    provider ? `${provider.label} · ${shortModel}` : 'Настройки LLM провайдера',
+    provider ? `${provider.label} · ${shortModel}` : 'Выбор модели',
     provider?.missing_hint,
   ]
     .filter(Boolean)
     .join('\n');
+
+  const handleSelectModel = async (providerId: ProviderName, model: string) => {
+    const itemKey = `${providerId}:${model}`;
+    setSwitchingKey(itemKey);
+    setSwitchError(null);
+    try {
+      await onUpdateProvider({ provider: providerId, model });
+      setPopoverOpen(false);
+    } catch (err) {
+      setSwitchError(err instanceof Error ? err.message : 'Не удалось переключить модель');
+    } finally {
+      setSwitchingKey(null);
+    }
+  };
+
+  const visibleGroups = presets
+    .map((p) => {
+      const isActiveProvider = provider?.provider === p.id;
+      const isConfigured = p.configured ?? (isActiveProvider && Boolean(provider?.configured));
+      const customSaved = savedModels[p.id] ?? [];
+      const models = buildProviderModelList(p.id, {
+        defaultModel: p.default_model,
+        activeModel: isActiveProvider ? provider?.model : null,
+        savedModels: customSaved,
+      });
+      return {
+        preset: p,
+        isActiveProvider,
+        isConfigured,
+        customSaved,
+        models,
+      };
+    })
+    .filter(
+      (g) => g.isConfigured || g.isActiveProvider || g.customSaved.length > 0
+    );
 
   return (
     <div className="relative" ref={popoverRef}>
@@ -219,207 +144,107 @@ export function ProviderSelector({ provider, onUpdateProvider }: ProviderSelecto
       </button>
 
       {popoverOpen && (
-        <div className="absolute left-0 bottom-full mb-2 w-[346px] sm:w-[366px] max-w-[calc(100vw-2rem)] max-h-[75vh] overflow-y-auto rounded-xl bg-[#131824] border border-slate-700/80 shadow-2xl p-4 z-50">
-          <div className="flex items-center justify-between mb-3">
-            <div>
-              <h3 className="text-sm font-semibold text-slate-100">LLM Провайдер</h3>
-              <p className="text-[11px] text-slate-400">
-                Живое переключение без перезапуска и сброса RAG-индекса
-              </p>
-            </div>
+        <div className="absolute left-0 bottom-full mb-2 w-[290px] sm:w-[320px] max-w-[calc(100vw-2rem)] rounded-xl bg-ui-elevated border border-slate-700/80 shadow-2xl p-3 z-50 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-slate-100">Выбор модели</span>
             <button
               type="button"
               onClick={() => setPopoverOpen(false)}
+              aria-label="Закрыть выбор модели"
               className="p-1 rounded-md text-slate-400 hover:text-slate-200 hover:bg-slate-800 cursor-pointer"
             >
-              <X className="w-4 h-4" />
+              <X className="w-3.5 h-3.5" />
             </button>
           </div>
 
-          <form onSubmit={handleSubmitProvider} className="space-y-3">
-            {/* Provider Tabs */}
-            <div className="grid grid-cols-2 gap-1.5">
-              {presets.map((p, idx) => {
-                const active = draftProvider === p.id;
-                const spanFull = idx === presets.length - 1 && presets.length % 2 === 1;
-                return (
-                  <button
-                    key={p.id}
-                    type="button"
-                    onClick={() => handleSelectPreset(p.id)}
-                    className={`px-2.5 py-1.5 rounded-lg text-xs font-medium text-left border transition cursor-pointer flex items-center justify-between ${
-                      spanFull ? 'col-span-2' : ''
-                    } ${
-                      active
-                        ? 'bg-indigo-500/20 border-indigo-400/50 text-indigo-200'
-                        : 'bg-slate-900/70 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700'
-                    }`}
-                  >
-                    <span className="truncate">{p.label}</span>
-                    {active && <Check className="w-3.5 h-3.5 text-indigo-300 shrink-0" />}
-                  </button>
-                );
-              })}
-            </div>
-
-            {/* Model */}
-            <div>
-              <div className="flex items-center justify-between mb-1">
-                <label className="block text-[11px] font-medium text-slate-400">Модель</label>
-                <button
-                  type="button"
-                  onClick={() => void handleFetchModels()}
-                  disabled={loadingModels}
-                  className="inline-flex items-center gap-1 text-[10px] text-indigo-300 hover:text-indigo-200 disabled:opacity-50 cursor-pointer"
-                >
-                  {loadingModels && <Loader2 className="w-2.5 h-2.5 animate-spin" />}
-                  <span>Список моделей</span>
-                </button>
+          <div className="max-h-[300px] overflow-y-auto space-y-2.5 pr-0.5">
+            {visibleGroups.length === 0 ? (
+              <div className="rounded-lg bg-ui-input border border-slate-800 p-3 text-[11px] text-slate-400">
+                Нет настроенных провайдеров. Откройте настройки моделей, чтобы добавить ключ и модели.
               </div>
-              <input
-                type="text"
-                value={draftModel}
-                onChange={(e) => setDraftModel(e.target.value)}
-                placeholder={presets.find((p) => p.id === draftProvider)?.default_model || 'model'}
-                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b0e14] border border-slate-700/80 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500 font-mono"
-              />
-              {availableModels.length > 0 && (
-                <select
-                  value={availableModels.includes(draftModel) ? draftModel : ''}
-                  onChange={(e) => {
-                    if (e.target.value) setDraftModel(e.target.value);
-                  }}
-                  className="mt-1.5 w-full px-2.5 py-1.5 rounded-lg bg-[#0b0e14] border border-indigo-500/40 text-xs text-slate-100 font-mono focus:outline-none cursor-pointer"
-                >
-                  <option value="">Выберите из доступных ({availableModels.length})...</option>
-                  {availableModels.map((m) => (
-                    <option key={m} value={m}>
-                      {m}
-                    </option>
-                  ))}
-                </select>
-              )}
-            </div>
+            ) : (
+              visibleGroups.map((group) => (
+                <div key={group.preset.id} className="space-y-1">
+                  <div className="flex items-center justify-between gap-2 px-1">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                          group.isConfigured ? 'bg-emerald-400' : 'bg-amber-400'
+                        }`}
+                      />
+                      <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 truncate">
+                        {group.preset.label}
+                      </span>
+                    </div>
 
-            {/* Yandex Folder ID */}
-            {draftProvider === 'yandex' && (
-              <div>
-                <label className="block text-[11px] font-medium text-slate-400 mb-1">
-                  Yandex Folder ID <span className="text-slate-500">(b1g...)</span>
-                </label>
-                <input
-                  type="text"
-                  value={draftFolderId}
-                  onChange={(e) => setDraftFolderId(e.target.value)}
-                  placeholder="Из .env (YANDEX_FOLDER_ID) или введите вручную"
-                  className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b0e14] border border-slate-700/80 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500 font-mono"
-                />
-              </div>
-            )}
+                    {!group.isConfigured && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPopoverOpen(false);
+                          onOpenModelSettings(group.preset.id);
+                        }}
+                        className="px-1.5 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-[9px] font-medium text-amber-200 cursor-pointer transition shrink-0"
+                      >
+                        Нужен ключ
+                      </button>
+                    )}
+                  </div>
 
-            {/* Base URL (Custom / Ollama / Cloud.ru) */}
-            {(draftProvider === 'custom' ||
-              draftProvider === 'ollama' ||
-              draftProvider === 'cloudru') && (
-              <div>
-                <label className="block text-[11px] font-medium text-slate-400 mb-1">
-                  Base URL (OpenAI-совместимый)
-                </label>
-                <input
-                  type="text"
-                  value={draftBaseUrl}
-                  onChange={(e) => setDraftBaseUrl(e.target.value)}
-                  placeholder={
-                    draftProvider === 'ollama'
-                      ? 'http://localhost:11434/v1'
-                      : draftProvider === 'cloudru'
-                        ? 'https://foundation-models.api.cloud.ru/v1'
-                        : 'https://api.example.com/v1'
-                  }
-                  className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b0e14] border border-slate-700/80 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500 font-mono"
-                />
-              </div>
-            )}
+                  <div className="space-y-0.5">
+                    {group.models.map((modelId) => {
+                      const isCurrent =
+                        group.isActiveProvider && shortModel === stripYandexPrefix(modelId);
+                      const isLoading = switchingKey === `${group.preset.id}:${modelId}`;
 
-            {/* Temporary Session API Key */}
-            {draftProvider !== 'ollama' && (
-              <div>
-                <div className="flex items-center justify-between gap-2 mb-1">
-                  <label className="text-[11px] font-medium text-slate-400 truncate">
-                    API Key <span className="text-slate-500">(необяз., иначе из .env)</span>
-                  </label>
-                  {provider?.provider === draftProvider && provider.masked_key && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setClearSessionKey((v) => !v);
-                        setDraftApiKey('');
-                      }}
-                      className="text-[10px] text-slate-400 hover:text-amber-300 underline cursor-pointer whitespace-nowrap shrink-0"
-                    >
-                      {clearSessionKey ? 'Отменить сброс' : `Ключ: ${provider.masked_key}`}
-                    </button>
-                  )}
+                      return (
+                        <button
+                          key={modelId}
+                          type="button"
+                          disabled={!group.isConfigured || switchingKey !== null}
+                          onClick={() => void handleSelectModel(group.preset.id, modelId)}
+                          className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-left text-[11px] font-mono transition ${
+                            isCurrent
+                              ? 'bg-indigo-500/20 border border-indigo-400/50 text-indigo-100'
+                              : group.isConfigured
+                                ? 'bg-ui-input/70 hover:bg-slate-800/80 border border-transparent text-slate-200 cursor-pointer'
+                                : 'bg-ui-input/40 border border-transparent text-slate-500 cursor-not-allowed'
+                          }`}
+                        >
+                          <span className="truncate">{modelId}</span>
+                          {isLoading ? (
+                            <Loader2 className="w-3.5 h-3.5 text-indigo-300 animate-spin shrink-0" />
+                          ) : isCurrent ? (
+                            <Check className="w-3.5 h-3.5 text-indigo-300 shrink-0" />
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
-                <div className="relative">
-                  <input
-                    type={showKey ? 'text' : 'password'}
-                    value={draftApiKey}
-                    onChange={(e) => {
-                      setDraftApiKey(e.target.value);
-                      setClearSessionKey(false);
-                    }}
-                    placeholder={
-                      clearSessionKey
-                        ? 'Ключ сессии будет сброшен (возврат к .env)'
-                        : provider?.provider === draftProvider && provider.masked_key
-                          ? 'Новый ключ для замены...'
-                          : 'Оставьте пустым для .env'
-                    }
-                    className="w-full pl-2.5 pr-9 py-1.5 rounded-lg bg-[#0b0e14] border border-slate-700/80 text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500 font-mono"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowKey((s) => !s)}
-                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-300 cursor-pointer"
-                    tabIndex={-1}
-                  >
-                    {showKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                  </button>
-                </div>
-              </div>
+              ))
             )}
+          </div>
 
-            {/* Status hint */}
-            {provider && provider.provider === draftProvider && !provider.configured && (
-              <div className="text-[11px] rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-200 px-2.5 py-2">
-                {provider.missing_hint}
-              </div>
-            )}
-
-            {saveError && (
-              <div className="text-[11px] rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-300 px-2.5 py-1.5">
-                {saveError}
-              </div>
-            )}
-
-            <div className="flex items-center justify-end gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => setPopoverOpen(false)}
-                className="px-3 py-1.5 rounded-lg text-xs text-slate-400 hover:text-slate-200 hover:bg-slate-800 cursor-pointer"
-              >
-                Отмена
-              </button>
-              <button
-                type="submit"
-                disabled={saving}
-                className="px-3.5 py-1.5 rounded-lg text-xs font-medium bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white cursor-pointer transition"
-              >
-                {saving ? 'Применяю...' : 'Применить'}
-              </button>
+          {switchError && (
+            <div className="text-[11px] rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-300 px-2.5 py-1.5">
+              {switchError}
             </div>
-          </form>
+          )}
+
+          <div className="pt-2 border-t border-slate-800/80">
+            <button
+              type="button"
+              onClick={() => {
+                setPopoverOpen(false);
+                onOpenModelSettings();
+              }}
+              className="w-full flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-ui-input hover:bg-slate-800/80 border border-slate-800 hover:border-slate-700 text-[11px] font-medium text-slate-300 hover:text-slate-100 cursor-pointer transition"
+            >
+              <Settings className="w-3.5 h-3.5 text-indigo-300 shrink-0" />
+              <span>Настроить модели и провайдеры</span>
+            </button>
+          </div>
         </div>
       )}
     </div>
